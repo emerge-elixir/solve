@@ -2,6 +2,7 @@ defmodule Solve.Runtime do
   @moduledoc false
 
   alias Solve.Collection
+  alias Solve.CollectionDelivery
   alias Solve.Controller
   alias Solve.ControllerSpec
   alias Solve.DependencyGraph
@@ -119,6 +120,12 @@ defmodule Solve.Runtime do
       _ ->
         {:noreply, state}
     end
+  end
+
+  def handle_info({:repair_collection, target, pid, generation, key, token}, state)
+      when is_pid(pid) and is_reference(token) do
+    CollectionDelivery.repair(state, target, pid, generation, key, token)
+    {:noreply, state}
   end
 
   def handle_info({:DOWN, ref, :process, pid, reason}, state)
@@ -271,6 +278,7 @@ defmodule Solve.Runtime do
       generation: 0,
       targets: %{},
       revision_dependents: revision_dependents(graph.dependents_map, specs),
+      collection_inputs: CollectionDelivery.inputs(specs),
       target_by_monitor: %{},
       sources: sources,
       events: events,
@@ -472,6 +480,7 @@ defmodule Solve.Runtime do
       params: params,
       dependencies: seed.dependencies,
       dependency_versions: seed.versions,
+      collection_inputs: Map.get(state.collection_inputs, spec.name, %{}),
       callbacks: callbacks
     ]
 

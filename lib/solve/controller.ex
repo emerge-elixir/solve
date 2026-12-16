@@ -160,6 +160,7 @@ defmodule Solve.Controller do
 
   require Logger
   alias Solve.Collection
+  alias Solve.CollectionDelivery
   alias Solve.DependencyUpdate
   alias Solve.SubscriberIndex
   alias Solve.Update
@@ -599,6 +600,8 @@ defmodule Solve.Controller do
          generation: Keyword.get(opts, :generation),
          revision: 0,
          dependency_versions: Keyword.get(opts, :dependency_versions, %{}),
+         collection_inputs: Keyword.get(opts, :collection_inputs, %{}),
+         collection_repairs: %{},
          deps_changed?: deps_changed?,
          subscribers: %{},
          subscription_refs_by_pid: %{},
@@ -762,13 +765,35 @@ defmodule Solve.Controller do
 
   @doc false
   def __handle_dependency_update_message__(
-        %DependencyUpdate{app: solve_app} = dependency_update,
-        %{solve_app: solve_app} = server_state
-      ) do
+        %DependencyUpdate{app: app, op: op} = update,
+        %{solve_app: app} = state
+      )
+      when is_tuple(op) do
+    case CollectionDelivery.prepare(update, state) do
+      {:ok, normalized, state} -> accept_dependency_update(normalized, state)
+      {:ignore, state} -> {:noreply, state}
+    end
+  end
+
+  def __handle_dependency_update_message__(
+        %DependencyUpdate{app: app} = update,
+        %{solve_app: app} = state
+      ),
+      do: accept_dependency_update(update, state)
+
+  def __handle_dependency_update_message__(%DependencyUpdate{}, state), do: {:noreply, state}
+
+  defp accept_dependency_update(dependency_update, server_state) do
     previous = Map.get(server_state.dependency_versions, dependency_update.key)
 
     if (server_state.generation == nil or dependency_update.version != nil) and
          Update.newer?(dependency_update.version, previous) do
+      server_state =
+        if dependency_update.op == :replace and
+             is_map_key(server_state.collection_repairs, dependency_update.key),
+           do: CollectionDelivery.clear(server_state, dependency_update.key),
+           else: server_state
+
       server_state =
         server_state
         |> apply_versioned_dependency_update(dependency_update)
@@ -778,10 +803,6 @@ defmodule Solve.Controller do
     else
       {:noreply, server_state}
     end
-  end
-
-  def __handle_dependency_update_message__(%DependencyUpdate{}, server_state) do
-    {:noreply, server_state}
   end
 
   @doc false

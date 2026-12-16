@@ -4,7 +4,13 @@ defmodule Solve.DependencyUpdate do
   @enforce_keys [:app, :key, :op]
   defstruct [:app, :key, :op, :id, :value, :ids, :version]
 
-  @type op :: :replace | :collection_put | :collection_delete | :collection_reorder
+  @type op ::
+          :replace
+          | :collection_put
+          | :collection_delete
+          | :collection_reorder
+          | {:collection_edit, {0, non_neg_integer()}}
+          | {:collection_repair, reference()}
 
   @type t :: %__MODULE__{
           app: GenServer.server() | nil,

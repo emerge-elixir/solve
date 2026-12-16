@@ -136,6 +136,163 @@ defmodule Solve.CollectionDeliveryTest do
         do: {revision, value}
   end
 
+  defp edit(app, base, id, n) do
+    %DependencyUpdate{
+      app: app,
+      key: :all,
+      op: {:collection_edit, {0, base}},
+      id: id,
+      value: %{value: n},
+      version: {0, base + 1}
+    }
+  end
+
+  test "edits check identity and base before applying and cannot change membership" do
+    {app, sink} = start_graph()
+    initial = :sys.get_state(sink)
+    {0, r} = initial.dependency_versions.all
+    valid = edit(app, r, 1.0, 7)
+
+    for invalid <- [
+          %{valid | app: self()},
+          %{valid | key: :other},
+          %{valid | version: nil},
+          %{valid | version: {0, r + 2}},
+          %{valid | value: nil},
+          %{valid | value: %URI{}},
+          %{valid | op: {:collection_edit, {1, r}}}
+        ] do
+      send(sink, invalid)
+    end
+
+    assert :sys.get_state(sink) === initial
+    send(sink, valid)
+    send(sink, %{valid | value: %{value: 99}})
+    send(sink, edit(app, r + 1, 1.0, 7))
+    current = :sys.get_state(sink)
+    assert current.dependency_versions.all == {0, r + 2}
+    assert current.dependencies.all.items[1].value === 0
+    assert current.dependencies.all.items[1.0].value === 7
+    assert current.dependencies.all.ids === initial.dependencies.all.ids
+    assert length(current.state.history) == 2
+  end
+
+  test "a missed revision repairs from the app even when the stream goes quiet" do
+    {app, sink} = start_graph()
+    before = :sys.get_state(sink)
+    change(app, {:rows, false}, 10)
+    # Model a lost delivery by restoring the last coherent controller state.
+    :sys.replace_state(sink, fn _ -> before end)
+    snapshot = change(app, {:rows, nil}, 11)
+    :sys.get_state(sink)
+    :sys.get_state(app)
+    current = :sys.get_state(sink)
+    assert current.dependencies.all === snapshot.exposed_state
+    assert current.dependency_versions.all === snapshot.version
+    assert current.collection_repairs == %{}
+    assert length(current.state.history) == 2
+  end
+
+  test "only one repair is pending; a later full snapshot fences its delayed reply" do
+    {app, sink} = start_graph()
+    before = :sys.get_state(sink)
+    {0, r} = before.dependency_versions.all
+    :sys.suspend(app)
+
+    try do
+      send(sink, edit(app, r, :missing, 8))
+      for i <- 1..10, do: send(sink, edit(app, r + i, 1, i))
+      pending = :sys.get_state(sink)
+      assert pending.dependencies === before.dependencies
+      assert pending.state === before.state
+      assert pending.dependency_versions === before.dependency_versions
+      token = pending.collection_repairs.all
+      assert is_reference(token)
+      {:messages, messages} = Process.info(app, :messages)
+      assert [^token] = for({:repair_collection, :sink, ^sink, _, :all, ref} <- messages, do: ref)
+
+      repair = %DependencyUpdate{
+        app: app,
+        key: :all,
+        op: {:collection_repair, make_ref()},
+        version: {0, r + 2},
+        value: Collection.empty()
+      }
+
+      send(sink, repair)
+      assert :sys.get_state(sink) === pending
+      send(sink, DependencyUpdate.replace(app, :all, before.dependencies.all, {0, r + 1}))
+      send(sink, %{repair | op: {:collection_repair, token}})
+      current = :sys.get_state(sink)
+      assert current.dependencies === before.dependencies
+      assert current.collection_repairs == %{}
+      assert current.dependency_versions.all == {0, r + 1}
+    after
+      :sys.resume(app)
+    end
+  end
+
+  test "repair requires a live generation and an unfiltered key; equal repair only clears pending" do
+    {app, sink} = start_graph()
+    before = :sys.get_state(sink)
+    {0, r} = before.dependency_versions.all
+
+    views = Solve.controller_pid(app, :views)
+    gen = :sys.get_state(views).generation
+    :sys.suspend(sink)
+    :sys.suspend(views)
+
+    try do
+      for {target, pid, generation, key} <- [
+            {:sink, self(), before.generation, :all},
+            {:sink, sink, before.generation + 1, :all},
+            {:sink, sink, before.generation, :missing},
+            {:views, views, gen, :positive}
+          ] do
+        send(app, {:repair_collection, target, pid, generation, key, make_ref()})
+      end
+
+      :sys.get_state(app)
+      assert {:messages, []} = Process.info(sink, :messages)
+      assert {:messages, []} = Process.info(views, :messages)
+      refute_received %DependencyUpdate{}
+    after
+      :sys.resume(sink)
+      :sys.resume(views)
+    end
+
+    send(sink, edit(app, r + 2, 1, 7))
+    :sys.get_state(sink)
+    :sys.get_state(app)
+    assert :sys.get_state(sink) === before
+  end
+
+  test "retirement discards pending repair while other controllers still process events" do
+    {app, _} = start_graph()
+    snapshot = change(app, {:rows, 1}, 3)
+    {0, r} = snapshot.version
+    fresh = Solve.controller_pid(app, {:copies, :fresh})
+    row = Solve.controller_pid(app, {:rows, 1})
+    :sys.suspend(app)
+
+    try do
+      # The removal and recreation will be processed before the old request.
+      for n <- [4, 3], do: Controller.dispatch(row, :set, n)
+      assert :sys.get_state(row).revision == 3
+      send(fresh, edit(app, r + 1, 1, 7))
+      assert is_reference(:sys.get_state(fresh).collection_repairs.all)
+    after
+      :sys.resume(app)
+    end
+
+    replacement = Solve.controller_pid(app, {:copies, :fresh})
+    assert replacement != fresh
+    current = :sys.get_state(replacement)
+    assert current.collection_repairs == %{}
+    assert current.dependency_versions.all == {0, r + 2}
+    assert length(current.state.history) == 1
+  end
+
   test "raw and Lookup observers retain all rows, order and refreshed routes" do
     {app, _} = start_graph()
     raw = Solve.subscribe(app, :rows)
