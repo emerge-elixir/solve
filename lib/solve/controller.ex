@@ -209,6 +209,7 @@ defmodule Solve.Controller do
     events = validate_events_option!(opts, __CALLER__)
 
     quote bind_quoted: [events: events] do
+      Solve.DependencyUsage.register(__MODULE__)
       use GenServer
 
       @behaviour Solve.Controller
@@ -298,6 +299,7 @@ defmodule Solve.Controller do
 
       defoverridable expose: 3, deps_changed: 3, handle_info: 2
       @on_definition Solve.Controller
+      @on_definition Solve.DependencyUsage
     end
   end
 
@@ -325,6 +327,7 @@ defmodule Solve.Controller do
     event_arities = resolve_event_arities!(events, env)
     validate_handle_info_arities!(handle_info_arities, env)
     handle_info_arity = List.first(handle_info_arities)
+    Solve.DependencyUsage.compile(env.module, event_arities, handle_info_arity)
 
     quote do
       @solve_controller_handle_info_arity unquote(handle_info_arity)
