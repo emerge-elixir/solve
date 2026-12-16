@@ -1,7 +1,7 @@
 defmodule Solve.OptimizationTest do
   use ExUnit.Case, async: false
 
-  alias Solve.{Collection, Controller, DependencyUpdate, Lookup}
+  alias Solve.{Collection, Controller, ControllerSpec, DependencyGraph, DependencyUpdate, Lookup}
 
   defmodule Item do
     use Solve.Controller, events: [:set]
@@ -193,6 +193,46 @@ defmodule Solve.OptimizationTest do
     assert Controller.subscribe(late).value == 1
     send(late, DependencyUpdate.replace(nil, :source, 1))
     assert Controller.subscribe(late).value == 2
+  end
+
+  test "graph compilation builds reverse edges once and keeps aliased dependents in rank order" do
+    specs = [
+      ControllerSpec.controller!(name: :root, module: Item),
+      ControllerSpec.controller!(name: :middle, module: Item, dependencies: [a: :root, b: :root]),
+      ControllerSpec.controller!(name: :leaf, module: Item, dependencies: [:root, :middle])
+    ]
+
+    assert {{:ok, graph}, [1]} =
+             counts([{DependencyGraph, :build_dependents_map, 1}], fn ->
+               DependencyGraph.compile(specs)
+             end)
+
+    assert graph.sorted_controller_names == [:root, :middle, :leaf]
+    assert graph.dependents_map == %{root: [:middle, :leaf], middle: [:leaf], leaf: []}
+  end
+
+  test "cycle diagnostics do not walk the already sorted chain" do
+    # Put the cycle last in the map's traversal order, not declaration order.
+    names = Map.keys(Map.new(1..514, &{String.to_atom("graph_node_#{&1}"), true}))
+    {chain, [left, right]} = Enum.split(names, 512)
+
+    {acyclic, tail} =
+      Enum.map_reduce(chain, [], fn name, dependencies ->
+        {ControllerSpec.controller!(name: name, module: Item, dependencies: dependencies), [name]}
+      end)
+
+    specs = [
+      ControllerSpec.controller!(name: left, module: Item, dependencies: tail ++ [right]),
+      ControllerSpec.controller!(name: right, module: Item, dependencies: [left])
+      | acyclic
+    ]
+
+    assert {{:error, {:cycle, cycle}}, [3]} =
+             counts([{DependencyGraph, :do_find_cycle, 4}], fn ->
+               DependencyGraph.compile(specs)
+             end)
+
+    assert cycle in [[left, right, left], [right, left, right]]
   end
 
   test "warm reads and an empty notification drain perform no recovery writes or scans" do

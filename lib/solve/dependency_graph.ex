@@ -35,12 +35,12 @@ defmodule Solve.DependencyGraph do
          :ok <- validate_dependency_references(controller_specs_by_name),
          :ok <- validate_dependency_binding_variants(controller_specs_by_name),
          :ok <- validate_self_dependencies(controller_specs_by_name),
-         {:ok, sorted_controller_names} <- topological_sort(controller_specs_by_name) do
+         {:ok, sorted_controller_names, dependents} <- topological_sort(controller_specs_by_name) do
       {:ok,
        %{
          controller_specs_by_name: controller_specs_by_name,
          sorted_controller_names: sorted_controller_names,
-         dependents_map: ordered_dependents(controller_specs_by_name, sorted_controller_names)
+         dependents_map: ordered_dependents(dependents, sorted_controller_names)
        }}
     end
   end
@@ -206,22 +206,11 @@ defmodule Solve.DependencyGraph do
     end)
   end
 
-  defp ordered_dependents(specs, sorted_names) do
+  defp ordered_dependents(dependents_map, sorted_names) do
     ranks = sorted_names |> Enum.with_index() |> Map.new()
 
-    Map.new(build_dependents_map(specs), fn {name, dependents} ->
+    Map.new(dependents_map, fn {name, dependents} ->
       {name, Enum.sort_by(dependents, &Map.fetch!(ranks, &1))}
-    end)
-  end
-
-  defp find_cycle(controller_specs_by_name) when is_map(controller_specs_by_name) do
-    controller_specs_by_name
-    |> Map.keys()
-    |> Enum.find_value([], fn controller_name ->
-      case do_find_cycle(controller_name, controller_specs_by_name, MapSet.new(), []) do
-        {:cycle, cycle, _visited} -> cycle
-        {:ok, _visited} -> nil
-      end
     end)
   end
 
@@ -292,9 +281,9 @@ defmodule Solve.DependencyGraph do
     dependents_map = build_dependents_map(controller_specs_by_name)
     in_degrees = build_in_degrees(controller_specs_by_name)
 
-    case kahn_algorithm(dependents_map, in_degrees, Map.keys(controller_specs_by_name)) do
-      {:ok, sorted_controller_names} -> {:ok, sorted_controller_names}
-      {:error, :cycle} -> {:error, {:cycle, find_cycle(controller_specs_by_name)}}
+    case kahn_algorithm(dependents_map, in_degrees) do
+      {:ok, names} -> {:ok, names, dependents_map}
+      {:cycle, remaining} -> {:error, {:cycle, find_cycle(controller_specs_by_name, remaining)}}
     end
   end
 
@@ -304,25 +293,17 @@ defmodule Solve.DependencyGraph do
     end)
   end
 
-  defp kahn_algorithm(dependents_map, in_degrees, all_nodes) do
-    initial_queue =
-      in_degrees
-      |> Enum.filter(fn {_node, degree} -> degree == 0 end)
-      |> Enum.map(fn {node, _degree} -> node end)
-
-    process_queue(
-      :queue.from_list(initial_queue),
-      dependents_map,
-      in_degrees,
-      length(all_nodes),
-      []
-    )
+  defp kahn_algorithm(dependents_map, in_degrees) do
+    initial_queue = for {node, 0} <- in_degrees, do: node
+    process_queue(:queue.from_list(initial_queue), dependents_map, in_degrees, [])
   end
 
-  defp process_queue(queue, dependents_map, in_degrees, count, result) do
+  defp process_queue(queue, dependents_map, in_degrees, result) do
     case :queue.out(queue) do
       {:empty, _} ->
-        if length(result) == count, do: {:ok, Enum.reverse(result)}, else: {:error, :cycle}
+        if length(result) == map_size(in_degrees),
+          do: {:ok, Enum.reverse(result)},
+          else: {:cycle, in_degrees}
 
       {{:value, node}, rest} ->
         {queue, degrees} =
@@ -334,40 +315,25 @@ defmodule Solve.DependencyGraph do
              Map.put(ds, dependent, degree)}
           end)
 
-        process_queue(queue, dependents_map, degrees, count, [node | result])
+        process_queue(queue, dependents_map, degrees, [node | result])
     end
   end
 
-  defp do_find_cycle(node, controller_specs_by_name, visited, stack) do
-    cond do
-      node in stack ->
-        {:cycle, cycle_from_stack(node, stack), visited}
+  defp find_cycle(specs, degrees) do
+    unresolved = Map.filter(specs, fn {name, _} -> Map.fetch!(degrees, name) > 0 end)
+    start = Enum.find(Map.keys(specs), &Map.has_key?(unresolved, &1))
+    do_find_cycle(start, unresolved, %{}, [])
+  end
 
-      MapSet.member?(visited, node) ->
-        {:ok, visited}
-
-      true ->
-        visited = MapSet.put(visited, node)
-        stack = [node | stack]
-        dependencies = controller_specs_by_name |> Map.fetch!(node) |> Map.get(:dependencies, [])
-
-        visit_dependencies(dependencies, controller_specs_by_name, visited, stack)
+  # Every node left by Kahn has at least one unresolved dependency. Following
+  # the first such edge must revisit a node, so no backtracking is needed.
+  defp do_find_cycle(node, unresolved, seen, path) do
+    if Map.has_key?(seen, node) do
+      cycle = Enum.take_while(path, &(&1 != node))
+      [node | Enum.reverse(cycle, [node])]
+    else
+      next = Enum.find(unresolved[node].dependencies, &Map.has_key?(unresolved, &1))
+      do_find_cycle(next, unresolved, Map.put(seen, node, true), [node | path])
     end
-  end
-
-  defp visit_dependencies(dependencies, specs, visited, stack) do
-    Enum.reduce_while(dependencies, {:ok, visited}, fn dependency, {:ok, acc} ->
-      case do_find_cycle(dependency, specs, acc, stack) do
-        {:cycle, _, _} = cycle -> {:halt, cycle}
-        {:ok, next} -> {:cont, {:ok, next}}
-      end
-    end)
-  end
-
-  defp cycle_from_stack(node, stack) do
-    stack
-    |> Enum.reverse()
-    |> Enum.drop_while(&(&1 != node))
-    |> Kernel.++([node])
   end
 end

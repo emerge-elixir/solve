@@ -42,7 +42,10 @@ lists are rejected. Revalidating a normalized spec preserves its graph.
 
 Compilation verifies unique atom names and binding keys, module atoms, params/collect/callback
 shapes, binding/source variants, known references, and acyclicity. A queue-based topological
-sort produces startup order. Direct-dependent lists are preordered once for reconciliation.
+sort produces startup order. The same reverse edges are ordered by startup rank for
+reconciliation. If sorting stalls, every unresolved node depends on another unresolved node.
+Following those edges to the first repeated node yields a closed cycle without revisiting
+already sorted chains.
 
 ## Versions and message ordering
 
