@@ -12,6 +12,8 @@ defmodule Solve.Runtime do
   @restart_limit 3
   @restart_window 5_000
   @attachment_attempts 3
+  @attachment_timeout 1_000
+  @attachment_wait_us @attachment_timeout * 1_000
   @retry_delay 100
 
   def init(module, opts) do
@@ -33,7 +35,7 @@ defmodule Solve.Runtime do
 
       case reconcile_names(graph.sorted_controller_names, state) do
         {:ok, state} ->
-          {:ok, state}
+          {:ok, reset_attachment_budget(state)}
 
         {:stop, reason, state} ->
           terminate(reason, state)
@@ -131,30 +133,20 @@ defmodule Solve.Runtime do
     {:stop, {:controller_supervisor_exit, reason}, state}
   end
 
-  def handle_info({:retry_attachment, target, subscriber, generation, token, attempt}, state) do
-    key = {target, subscriber}
+  def handle_info({:retry_attachment, _, _, _, _, _} = message, state),
+    do: enqueue_retry(message, state)
 
-    cond do
-      Map.get(state.pending_attachments, key) != {generation, token} ->
-        {:noreply, state}
+  def handle_info({:retry_bindings, _, _, _, _} = message, state),
+    do: enqueue_retry(message, state)
 
-      target_generation(target, state) == generation and subscribed?(target, subscriber, state) ->
-        {_, state} = subscribe_target(target, subscriber, state, attempt)
-        {:noreply, state}
+  def handle_info(:drain_attachment_retry, state) do
+    case :queue.out(state.retry_queue) do
+      {{:value, message}, rest} ->
+        state = run_retry(message, %{state | retry_queue: rest})
+        unless :queue.is_empty(rest), do: send(self(), :drain_attachment_retry)
+        {:noreply, reset_attachment_budget(state)}
 
-      true ->
-        {:noreply, %{state | pending_attachments: Map.delete(state.pending_attachments, key)}}
-    end
-  end
-
-  def handle_info({:retry_bindings, target, generation, token, attempt}, state) do
-    case Map.get(state.targets, target) do
-      %{binding_retry: %{token: ^token, attempt: ^attempt, timer: timer}} when timer != nil ->
-        if target_generation(target, state) == generation,
-          do: {:noreply, sync_bindings(target, state, true)},
-          else: {:noreply, state}
-
-      _ ->
+      {:empty, _} ->
         {:noreply, state}
     end
   end
@@ -165,6 +157,41 @@ defmodule Solve.Runtime do
   end
 
   def handle_info(_message, state), do: {:noreply, state}
+
+  # A burst of expired timers must not become a burst of blocking calls ahead
+  # of the app mailbox. Service one target per turn, rechecking ownership then.
+  defp enqueue_retry(message, state) do
+    if :queue.is_empty(state.retry_queue), do: send(self(), :drain_attachment_retry)
+    {:noreply, %{state | retry_queue: :queue.in(message, state.retry_queue)}}
+  end
+
+  defp run_retry({:retry_attachment, target, subscriber, generation, token, attempt}, state) do
+    key = {target, subscriber}
+
+    cond do
+      Map.get(state.pending_attachments, key) != {generation, token} ->
+        state
+
+      target_generation(target, state) == generation and subscribed?(target, subscriber, state) ->
+        {_, state} = subscribe_target(target, subscriber, state, attempt)
+        state
+
+      true ->
+        %{state | pending_attachments: Map.delete(state.pending_attachments, key)}
+    end
+  end
+
+  defp run_retry({:retry_bindings, target, generation, token, attempt}, state) do
+    case Map.get(state.targets, target) do
+      %{binding_retry: %{token: ^token, attempt: ^attempt, timer: timer}} when timer != nil ->
+        if target_generation(target, state) == generation,
+          do: sync_bindings(target, state, true),
+          else: state
+
+      _ ->
+        state
+    end
+  end
 
   defp build_state(graph, supervisor, params, start_timeout) do
     specs =
@@ -220,6 +247,8 @@ defmodule Solve.Runtime do
       subscribers: %{},
       subscriber_monitors: %{},
       pending_attachments: %{},
+      attachment_wait_us: @attachment_wait_us,
+      retry_queue: :queue.new(),
       restart_history: %{},
       restart_timer: nil
     })
@@ -448,7 +477,12 @@ defmodule Solve.Runtime do
 
       {current, targets} ->
         cancel_binding_retry(current.binding_retry)
-        Enum.each(current.bindings, fn {_, entry} -> unsubscribe_binding(entry) end)
+
+        state =
+          Enum.reduce(current.bindings, state, fn {_, entry}, acc ->
+            unsubscribe_binding(entry, acc)
+          end)
+
         Process.demonitor(current.monitor, [:flush])
         pending = Map.reject(state.pending_attachments, fn {{name, _}, _} -> name === target end)
 
@@ -481,10 +515,10 @@ defmodule Solve.Runtime do
       Enum.reduce(spec.dependency_bindings, {state, %{}}, fn binding, {acc, failed} ->
         source = snapshot(binding.source, acc)
 
-        attempt? = retry? or retry == nil or Map.get(retry.sources, binding.key) != source.pid
-        {acc, attached?} = sync_binding(target, binding, source, acc, attempt?, dependencies)
-        failed = if attached?, do: failed, else: Map.put(failed, binding.key, source.pid)
-        {acc, failed}
+        case sync_binding(target, binding, source, acc, retry?, dependencies) do
+          {:ok, acc} -> {acc, failed}
+          {:failed, acc, entry} -> {acc, Map.put(failed, binding.key, entry)}
+        end
       end)
 
     finish_binding_retry(target, state, failed, retry, retry?)
@@ -495,40 +529,51 @@ defmodule Solve.Runtime do
          %{kind: :single} = binding,
          %{pid: pid} = source,
          state,
-         attempt?,
+         retry?,
          _dependencies
        )
        when is_pid(pid),
-       do: sync_single_binding(target, binding, source, state, attempt?)
+       do: sync_single_binding(target, binding, source, state, retry?)
 
-  defp sync_binding(target, binding, source, state, _attempt?, dependencies),
-    do: {sync_snapshot_binding(target, binding, source, state, dependencies), true}
+  defp sync_binding(target, binding, source, state, _retry?, dependencies),
+    do: {:ok, sync_snapshot_binding(target, binding, source, state, dependencies)}
 
-  defp sync_single_binding(target, binding, source, state, attempt?) do
+  defp sync_single_binding(target, binding, %{pid: pid}, state, retry?) do
     record = Map.fetch!(state.targets, target)
     old = Map.get(record.bindings, binding.key)
+    pending = record.binding_retry && Map.get(record.binding_retry.sources, binding.key)
 
-    cond do
-      old != nil and old.pid == source.pid ->
-        {state, true}
+    case {old, pending} do
+      {%{pid: ^pid}, _} ->
+        {:ok, state}
 
-      not attempt? ->
-        {state, false}
+      {_, %{pid: ^pid}} when not retry? ->
+        {:failed, state, pending}
 
-      true ->
-        unsubscribe_binding(old)
+      _ ->
+        state = unsubscribe_binding(old, state)
+        # A timed-out request may still be queued. Replay it with the same ref.
+        entry = if match?(%{pid: ^pid}, pending), do: pending, else: %{pid: pid, ref: make_ref()}
 
-        case safe_dependency_subscribe(source.pid, record.pid, binding.key) do
-          {:ok, value, ref} ->
-            send(record.pid, dependency_message(binding, value))
+        slots = if retry?, do: map_size(record.binding_retry.sources), else: 1
 
-            {put_in(state.targets[target].bindings[binding.key], %{pid: source.pid, ref: ref}),
-             true}
+        {result, state} =
+          attachment_call(state, slots, fn timeout ->
+            safe_dependency_subscribe(pid, {record.pid, entry.ref}, binding.key, timeout)
+          end)
 
-          :failed ->
-            {update_in(state.targets[target].bindings, &Map.delete(&1, binding.key)), false}
-        end
+        finish_single_binding(target, binding, entry, result, state)
     end
+  end
+
+  defp finish_single_binding(target, binding, entry, {:ok, value, ref}, state) do
+    send(state.targets[target].pid, dependency_message(binding, value))
+    {:ok, put_in(state.targets[target].bindings[binding.key], %{entry | ref: ref})}
+  end
+
+  defp finish_single_binding(target, binding, entry, :failed, state) do
+    state = update_in(state.targets[target].bindings, &Map.delete(&1, binding.key))
+    {:failed, state, entry}
   end
 
   defp sync_snapshot_binding(target, binding, source, state, dependencies) do
@@ -536,13 +581,16 @@ defmodule Solve.Runtime do
     old = Map.get(record.bindings, binding.key)
 
     if old == nil or Map.get(old, :version) != source.version do
-      unsubscribe_binding(old)
+      state = unsubscribe_binding(old, state)
       send(record.pid, dependency_message(binding, source, dependencies))
       put_in(state.targets[target].bindings[binding.key], %{pid: nil, version: source.version})
     else
       state
     end
   end
+
+  defp finish_binding_retry(_target, state, failed, nil, _retry?) when map_size(failed) == 0,
+    do: state
 
   defp finish_binding_retry(target, state, failed, retry, retry?) do
     next =
@@ -551,7 +599,8 @@ defmodule Solve.Runtime do
           cancel_binding_retry(retry)
           nil
 
-        retry == nil or Enum.any?(failed, fn {key, pid} -> Map.get(retry.sources, key) != pid end) ->
+        retry == nil or
+            Enum.any?(failed, fn {key, entry} -> Map.get(retry.sources, key) != entry end) ->
           cancel_binding_retry(retry)
           schedule_binding_retry(target, state, failed, make_ref(), 1)
 
@@ -565,7 +614,7 @@ defmodule Solve.Runtime do
           %{retry | sources: failed}
       end
 
-    put_in(state.targets[target].binding_retry, next)
+    if next === retry, do: state, else: put_in(state.targets[target].binding_retry, next)
   end
 
   defp schedule_binding_retry(target, state, sources, token, attempt) do
@@ -611,13 +660,32 @@ defmodule Solve.Runtime do
 
   defp binding_value(_binding, source), do: source.exposed_state
 
-  defp unsubscribe_binding(%{pid: pid, ref: ref}) when is_pid(pid) do
-    GenServer.call(pid, {:unsubscribe, ref}, 1_000)
-  catch
-    :exit, _ -> :ok
+  defp unsubscribe_binding(%{pid: pid, ref: ref}, state) when is_pid(pid) do
+    {_, state} =
+      attachment_call(state, 1, fn timeout ->
+        try do
+          GenServer.call(pid, {:unsubscribe, ref}, timeout)
+        catch
+          :exit, _ -> :ok
+        end
+      end)
+
+    state
   end
 
-  defp unsubscribe_binding(_entry), do: :ok
+  defp unsubscribe_binding(_entry, state), do: state
+
+  # Charge only time inside optional attachment calls, not child startup,
+  # graph traversal or user callbacks. Split a retry turn across missing keys.
+  defp attachment_call(state, slots, fun) do
+    share_ms = max(1, div(@attachment_timeout, slots))
+    timeout = min(div(state.attachment_wait_us, 1_000), share_ms)
+    {elapsed, result} = :timer.tc(fun, [timeout])
+    {result, %{state | attachment_wait_us: max(0, state.attachment_wait_us - elapsed)}}
+  end
+
+  defp reset_attachment_budget(%{attachment_wait_us: @attachment_wait_us} = state), do: state
+  defp reset_attachment_budget(state), do: %{state | attachment_wait_us: @attachment_wait_us}
 
   defp materialize_collection(source, ids, state) do
     entries =
@@ -768,11 +836,19 @@ defmodule Solve.Runtime do
   end
 
   defp attach_subscribers(target, state) do
-    Enum.reduce(Map.get(state.subscribers, target, MapSet.new()), state, fn subscriber, acc ->
-      {value, acc} = subscribe_target(target, subscriber, acc)
-      send(subscriber, Update.message(value))
-      acc
-    end)
+    if subscribers = Map.get(state.subscribers, target) do
+      current = snapshot(target, state)
+
+      Enum.reduce(subscribers, state, fn subscriber, acc ->
+        {result, acc} = attachment_call(acc, 1, &safe_snapshot(current.pid, subscriber, &1))
+
+        {value, acc} = finish_subscription(result, current, subscriber, acc, 0)
+        send(subscriber, Update.message(value))
+        acc
+      end)
+    else
+      state
+    end
   end
 
   defp notify(target, value, state) do
@@ -859,8 +935,8 @@ defmodule Solve.Runtime do
       end
   end
 
-  defp safe_snapshot(pid, subscriber) do
-    case Controller.subscribe_snapshot(pid, subscriber) do
+  defp safe_snapshot(pid, subscriber, timeout \\ @attachment_timeout) do
+    case Controller.subscribe_snapshot(pid, subscriber, timeout) do
       %Update{pid: ^pid} = value -> {:ok, value}
       other -> {:error, {:invalid_controller_snapshot, other}}
     end
@@ -868,8 +944,10 @@ defmodule Solve.Runtime do
     :exit, reason -> {:error, reason}
   end
 
-  defp safe_dependency_subscribe(pid, subscriber, key) do
-    Controller.subscribe_dependency(pid, subscriber, key)
+  defp safe_dependency_subscribe(_pid, _subscriber, _key, 0), do: :failed
+
+  defp safe_dependency_subscribe(pid, subscriber, key, timeout) do
+    Controller.subscribe_dependency(pid, subscriber, key, timeout)
   catch
     :exit, _reason -> :failed
   end
@@ -971,6 +1049,6 @@ defmodule Solve.Runtime do
     :exit, _ -> :ok
   end
 
-  defp noreply({:ok, state}), do: {:noreply, state}
+  defp noreply({:ok, state}), do: {:noreply, reset_attachment_budget(state)}
   defp noreply({:stop, reason, state}), do: {:stop, reason, state}
 end

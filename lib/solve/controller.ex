@@ -481,8 +481,11 @@ defmodule Solve.Controller do
   end
 
   @doc false
-  def subscribe_dependency(controller, subscriber, key) do
-    GenServer.call(controller, {:subscribe_dependency, subscriber, key}, 1_000)
+  # Runtime retries supply a stable ref. A bare PID requests a new stream.
+  @spec subscribe_dependency(GenServer.server(), pid() | {pid(), reference()}, atom(), timeout()) ::
+          {:ok, Update.t(), reference()} | :failed
+  def subscribe_dependency(controller, subscriber, key, timeout \\ 1_000) do
+    GenServer.call(controller, {:subscribe_dependency, subscriber, key}, timeout)
   end
 
   @doc false
@@ -597,10 +600,23 @@ defmodule Solve.Controller do
   end
 
   @doc false
-  def __handle_dependency_subscribe__(subscriber, key, server_state) do
-    ref = make_ref()
-    state = put_subscription(server_state, ref, subscriber, {:dependency, key})
-    {:reply, {:ok, __snapshot__(state), ref}, state}
+  def __handle_dependency_subscribe__(subscriber, key, server_state) when is_pid(subscriber) do
+    __handle_dependency_subscribe__({subscriber, make_ref()}, key, server_state)
+  end
+
+  def __handle_dependency_subscribe__({subscriber, ref}, key, server_state)
+      when is_pid(subscriber) and is_reference(ref) do
+    case Map.get(server_state.subscribers, ref) do
+      nil ->
+        state = put_subscription(server_state, ref, subscriber, {:dependency, key})
+        {:reply, {:ok, __snapshot__(state), ref}, state}
+
+      %{subscriber: ^subscriber, kind: {:dependency, ^key}} ->
+        {:reply, {:ok, __snapshot__(server_state), ref}, server_state}
+
+      _other_subscription ->
+        {:reply, :failed, server_state}
+    end
   end
 
   @doc false

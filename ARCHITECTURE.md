@@ -163,10 +163,26 @@ On source replacement, the app reattaches the dependent; on stop it sends a vers
 Failed attachments share one retry chain per dependent target, fenced by target
 generation and a chain token. Only missing attachments are retried; healthy bindings
 remain attached. There are at most three retry rounds after the initial attempt.
+The coordinator allocates a subscription ref per dependent, binding key and source
+instance. Retries reuse it because a timed-out call may still be queued. A replay
+returns a fresh snapshot without adding a second stream. Independent low-level
+subscriptions with a bare subscriber PID still receive separate refs.
 Ordinary reconciliation neither adds parallel timers nor resets an exhausted budget.
 A changed failed source PID starts a fresh chain; success or target retirement cancels
-it. Exhaustion alone does not restart a live controller. This bookkeeping concerns
-subscription acquisition, not scheduling graph computation.
+it. Exhaustion alone does not restart a live controller.
+
+Each reconciliation shares one second of waiting across optional dependency
+attachments, internal detachments and external observer reattachments. Once the
+budget is spent, missing bindings go through the normal retry path; observer and
+internal detach requests can still be sent without waiting for replies. Mandatory
+startup snapshots, supervisor work, user callbacks and explicit raw unsubscribe
+are outside this budget. It is not a wall-clock deadline for graph reconciliation.
+
+Expired retry timers join a FIFO. The coordinator handles one retry target per
+mailbox turn, checking generation and token at execution time. A binding retry
+splits its wait allowance across missing keys. This lets unrelated requests run
+between retries without transferring subscription ownership to another process.
+A backlog can delay an individual retry beyond its timer delay.
 
 ### Collection bindings: app-owned atomic snapshots
 
