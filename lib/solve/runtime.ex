@@ -289,7 +289,7 @@ defmodule Solve.Runtime do
   defp reconcile_source(name, state) do
     spec = Map.fetch!(state.controller_specs_by_name, name)
     {params, context} = reconciliation_inputs(spec, state)
-    dependencies = if context, do: context.dependencies, else: %{}
+    dependencies = context && context.dependencies
 
     case spec.variant do
       :singleton ->
@@ -311,14 +311,20 @@ defmodule Solve.Runtime do
     end
   end
 
-  defp reconciliation_inputs(spec, state) do
-    context = if is_function(spec.params, 1), do: dependency_context(spec, state)
-    params = if context, do: spec.params.(context), else: spec.params
+  defp reconciliation_inputs(%{params: params} = spec, state) do
+    cond do
+      is_function(params, 1) ->
+        context = dependency_context(spec, state)
+        {params.(context), context}
 
-    context =
-      if params in [nil, false], do: context, else: context || dependency_context(spec, state)
+      params in [nil, false] or spec.variant == :singleton ->
+        # Literal singletons need all values only at startup. A retained one
+        # projects individual snapshots after checking their binding versions.
+        {params, nil}
 
-    {params, context}
+      true ->
+        {params, dependency_context(spec, state)}
+    end
   end
 
   defp dependency_context(spec, state),
@@ -348,6 +354,9 @@ defmodule Solve.Runtime do
         if MapSet.member?(desired, id), do: acc, else: stop_target({spec.name, id}, acc)
       end)
 
+    # The coordinator's accepted source versions are fixed for the whole batch.
+    seed = if entries != [], do: startup_seed(spec, state, dependencies)
+
     Enum.reduce_while(entries, {:ok, state}, fn {id, opts}, {:ok, acc} ->
       case reconcile_target(
              {spec.name, id},
@@ -355,7 +364,8 @@ defmodule Solve.Runtime do
              opts.params,
              Map.merge(spec.callbacks, opts.callbacks),
              acc,
-             dependencies
+             dependencies,
+             seed
            ) do
         {:ok, next} -> {:cont, {:ok, next}}
         stop -> {:halt, stop}
@@ -363,7 +373,7 @@ defmodule Solve.Runtime do
     end)
   end
 
-  defp reconcile_target(target, spec, params, callbacks, state, dependencies) do
+  defp reconcile_target(target, spec, params, callbacks, state, dependencies, seed \\ nil) do
     current = Map.get(state.targets, target)
 
     cond do
@@ -382,11 +392,22 @@ defmodule Solve.Runtime do
         {:ok, sync_bindings(target, state, false, dependencies)}
 
       true ->
-        start_target(target, spec, params, callbacks, state, dependencies)
+        seed = seed || startup_seed(spec, state, dependencies)
+        start_target(target, spec, params, callbacks, state, seed)
     end
   end
 
-  defp start_target(target, spec, params, callbacks, state, dependencies, attempt \\ 1) do
+  defp startup_seed(spec, state, dependencies) do
+    versions = dependency_versions(spec, state)
+
+    %{
+      dependencies: dependencies || dependency_values(spec, state),
+      versions: versions,
+      bindings: Map.new(versions, fn {key, version} -> {key, %{pid: nil, version: version}} end)
+    }
+  end
+
+  defp start_target(target, spec, params, callbacks, state, seed, attempt \\ 1) do
     generation = state.generation + 1
     state = %{state | generation: generation}
 
@@ -396,8 +417,8 @@ defmodule Solve.Runtime do
       generation: generation,
       timeout: state.start_timeout,
       params: params,
-      dependencies: dependencies,
-      dependency_versions: dependency_versions(spec, state),
+      dependencies: seed.dependencies,
+      dependency_versions: seed.versions,
       callbacks: callbacks
     ]
 
@@ -420,7 +441,7 @@ defmodule Solve.Runtime do
           snapshot: initial,
           params: params,
           callbacks: callbacks,
-          bindings: %{},
+          bindings: seed.bindings,
           binding_retry: nil
         }
 
@@ -434,13 +455,13 @@ defmodule Solve.Runtime do
           if is_atom(target), do: update_in(state.sources, &Map.delete(&1, target)), else: state
 
         if old, do: terminate_child(state.supervisor, old.pid)
-        state = sync_bindings(target, state, false, dependencies)
+        state = sync_bindings(target, state, false)
         state = attach_subscribers(target, state)
         {:ok, state}
 
       {:error, reason} ->
         with {:ok, state} <- record_failure(target, reason, state, attempt) do
-          start_target(target, spec, params, callbacks, state, dependencies, attempt + 1)
+          start_target(target, spec, params, callbacks, state, seed, attempt + 1)
         end
     end
   end
@@ -586,13 +607,29 @@ defmodule Solve.Runtime do
     end
   end
 
-  defp finish_single_binding(target, binding, entry, {:ok, value, ref}, state) do
-    send(state.targets[target].pid, dependency_message(binding, value))
+  defp finish_single_binding(
+         target,
+         binding,
+         entry,
+         {:ok, %{version: version} = value, ref},
+         state
+       ) do
+    record = state.targets[target]
+
+    # The live snapshot can be newer than the value installed at init.
+    unless match?(%{version: ^version}, record.bindings[binding.key]),
+      do: send(record.pid, dependency_message(binding, value))
+
     {:ok, put_in(state.targets[target].bindings[binding.key], %{entry | ref: ref})}
   end
 
   defp finish_single_binding(target, binding, entry, :failed, state) do
-    state = update_in(state.targets[target].bindings, &Map.delete(&1, binding.key))
+    # Preserve a seed across retries, but never keep a detached live ref.
+    state =
+      if match?(%{ref: _}, state.targets[target].bindings[binding.key]),
+        do: update_in(state.targets[target].bindings, &Map.delete(&1, binding.key)),
+        else: state
+
     {:failed, state, entry}
   end
 
@@ -673,9 +710,15 @@ defmodule Solve.Runtime do
   end
 
   defp binding_value(%{kind: :collection, filter: filter}, source) when is_function(filter, 2) do
-    source.exposed_state
-    |> Enum.filter(fn {id, value} -> filter.(id, value) end)
-    |> Collection.new()
+    collection = source.exposed_state
+
+    {ids, items} =
+      Enum.reduce(collection.ids, {[], %{}}, fn id, {ids, items} = acc ->
+        value = Map.fetch!(collection.items, id)
+        if filter.(id, value), do: {[id | ids], Map.put(items, id, value)}, else: acc
+      end)
+
+    %Collection{ids: Enum.reverse(ids), items: items}
   end
 
   defp binding_value(_binding, source), do: source.exposed_state

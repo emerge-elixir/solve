@@ -30,10 +30,16 @@ defmodule Solve.OptimizationTest do
           variant: :collection,
           collect: fn _ -> Enum.map(1..10, &{&1, true}) end
         ),
+        controller!(name: :tick, module: Item),
         controller!(
           name: :sum,
           module: Sum,
-          dependencies: [items: collection(:items, &__MODULE__.keep/2)]
+          dependencies: [
+            :tick,
+            :inactive,
+            items: collection(:items, &__MODULE__.keep/2),
+            positive: collection(:items, &__MODULE__.positive/2)
+          ]
         ),
         controller!(
           name: :inactive,
@@ -45,6 +51,7 @@ defmodule Solve.OptimizationTest do
     end
 
     def keep(_id, _value), do: true
+    def positive(_id, %{value: value}), do: value > 0
     def inactive_filter(_id, _value), do: true
   end
 
@@ -64,6 +71,36 @@ defmodule Solve.OptimizationTest do
             %{dependencies: %{catalog: %{value: {_, entries}}}} -> entries
           end
         )
+      ]
+    end
+  end
+
+  defmodule RaceSource do
+    use Solve.Controller, events: [:set]
+    @impl true
+    def init(_, _), do: %{pid: self(), value: 0}
+    def set(value, state), do: %{state | value: value}
+  end
+
+  defmodule RaceSink do
+    use Solve.Controller
+    @impl true
+    def init(_, %{left: %{pid: pid, value: 0}, right: %{value: 0}}) do
+      # The coordinator is waiting for this child, so only the upcoming live
+      # handshakes can observe this revision before the subscriptions exist.
+      Controller.dispatch(pid, :set, 1)
+      :sys.get_state(pid)
+      %{}
+    end
+  end
+
+  defmodule StartupRace do
+    use Solve
+    @impl true
+    def controllers do
+      [
+        controller!(name: :source, module: RaceSource),
+        controller!(name: :sink, module: RaceSink, dependencies: [left: :source, right: :source])
       ]
     end
   end
@@ -208,6 +245,105 @@ defmodule Solve.OptimizationTest do
                :sys.get_state(app)
                assert Solve.subscribe(app, :sum).sum == 7
              end)
+  end
+
+  @tag :capture_log
+  test "initial and restarted sinks receive no duplicate seed messages" do
+    patterns = [
+      {Solve.Runtime, :dependency_message, 3},
+      {Controller, :__handle_dependency_update_message__, 2}
+    ]
+
+    assert {{app, original}, [0, 0]} =
+             counts(patterns, fn ->
+               app = start_supervised!({Graph, name: nil})
+               sink = Solve.controller_pid(app, :sum)
+               assert :sys.get_state(sink).dependencies.inactive == nil
+               {app, sink}
+             end)
+
+    assert {replacement, [0, 0]} =
+             counts(patterns, fn ->
+               Process.exit(original, :kill)
+               await(fn -> Solve.controller_pid(app, :sum) not in [nil, original] end)
+               sink = Solve.controller_pid(app, :sum)
+               assert :sys.get_state(sink).dependencies.items.ids == Enum.to_list(1..10)
+               sink
+             end)
+
+    state = :sys.get_state(app)
+    versions = :sys.get_state(replacement).dependency_versions
+    bindings = state.targets.sum.bindings
+    assert bindings.items.version == versions.items
+    assert bindings.positive.version == versions.positive
+    assert bindings.inactive.version == versions.inactive
+    assert bindings.tick.pid == state.targets.tick.pid
+    assert is_reference(bindings.tick.ref)
+  end
+
+  test "collection children share a version seed but install independent live refs" do
+    entries = for id <- 1..10, do: {id, true}
+    patterns = [{Solve.Runtime, :dependency_versions, 2}, {Solve.Runtime, :dependency_message, 3}]
+
+    assert {app, [builds, 0]} =
+             counts(patterns, fn -> start_supervised!({Recollect, name: nil, params: entries}) end)
+
+    assert builds <= 2
+    state = :sys.get_state(app)
+    refs = for {id, _} <- entries, do: state.targets[{:rows, id}].bindings.catalog.ref
+    assert MapSet.size(MapSet.new(refs)) == 10
+
+    for {id, _} <- entries do
+      row = state.targets[{:rows, id}].pid
+
+      assert :sys.get_state(row).dependency_versions.catalog ==
+               state.targets.catalog.snapshot.version
+    end
+  end
+
+  test "a newer live handshake reaches each alias during startup and later updates stay direct" do
+    assert {app, [2]} =
+             counts([{Solve.Runtime, :dependency_message, 3}], fn ->
+               start_supervised!({StartupRace, name: nil})
+             end)
+
+    sink = Solve.controller_pid(app, :sink)
+    source = Solve.controller_pid(app, :source)
+    assert %{left: %{value: 1}, right: %{value: 1}} = :sys.get_state(sink).dependencies
+    bindings = :sys.get_state(app).targets.sink.bindings
+    refute bindings.left.ref == bindings.right.ref
+    Controller.dispatch(source, :set, 2)
+    :sys.get_state(source)
+    assert %{left: %{value: 2}, right: %{value: 2}} = :sys.get_state(sink).dependencies
+  end
+
+  test "retained literal singletons project only snapshot bindings due for delivery" do
+    app = start_supervised!({Graph, name: nil})
+    sink = Solve.controller_pid(app, :sum)
+    patterns = [{Graph, :keep, 2}, {Graph, :positive, 2}, {Solve.Runtime, :dependency_message, 3}]
+
+    set = fn target, value ->
+      pid = Solve.controller_pid(app, target)
+      Controller.dispatch(pid, :set, value)
+      :sys.get_state(pid)
+      :sys.get_state(app).sources.items.version
+    end
+
+    assert {initial, [0, 0, 0]} = counts(patterns, fn -> set.(:tick, 1) end)
+    assert :sys.get_state(sink).dependencies.tick == %{value: 1}
+
+    for {id, value, expected} <- [{3, 1, [3]}, {1, 2, [1, 3]}, {3, -1, [1]}, {3, -2, [1]}] do
+      assert {version, [10, 10, 2]} = counts(patterns, fn -> set.({:items, id}, value) end)
+      assert version > initial
+      state = :sys.get_state(sink)
+      assert state.dependency_versions.items == version
+      assert state.dependency_versions.positive == version
+      assert state.dependencies.items.items[id].value == value
+      assert state.dependencies.positive.ids == expected
+    end
+
+    assert {_, [0, 0, 0]} = counts(patterns, fn -> set.(:tick, 2) end)
+    assert Solve.controller_pid(app, :sum) == sink
   end
 
   test "collection reduction can halt before fetching later IDs and supports suspended continuations" do

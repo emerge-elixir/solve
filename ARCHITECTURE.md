@@ -156,8 +156,14 @@ new messages, subscription routes, transport metadata or implicit source dispatc
 
 ### Single bindings: direct versioned updates
 
-A dependent subscribes directly to its running singleton source. The initial handshake and
-later `%Solve.DependencyUpdate{op: :replace}` messages carry a complete value and version.
+A controller starts with dependency values and versions already installed. The app seeds
+snapshot bindings from those versions instead of sending the values a second time. Children
+of one collection share the same initial versions but have independent subscription refs.
+
+A dependent still subscribes directly to its running singleton source. The initial handshake
+returns a complete value and version. The app forwards it only if its version differs from
+the installed seed. Later `%Solve.DependencyUpdate{op: :replace}` messages come directly
+from the source.
 The dependent atomically replaces that binding and recomputes exposure only for newer versions.
 On source replacement, the app reattaches the dependent; on stop it sends a versioned nil value.
 Failed attachments share one retry chain per dependent target, fenced by target
@@ -196,8 +202,10 @@ restart. Filtered and unfiltered dependency values are derived exclusively from 
 accepted source snapshot and sent as versioned `:replace` dependency messages.
 
 Reconciliation avoids dependency projection for literal inactive params, and normalizes
-the built-in default params function once at runtime setup. Active reconciliation
-reuses projected dependency values across params, startup and snapshot binding delivery.
+the built-in default params function once at runtime setup. A running singleton with
+literal params projects only the snapshot bindings whose versions need delivery.
+Dynamic params and collection callbacks still get full dependency values, reused
+across params, startup and snapshot binding delivery.
 Filters must return deterministic results for a given snapshot; invocation counts
 are not a callback contract. Arbitrary dynamic params/collect callbacks are not cached
 across updates. Live singleton subscription handshakes still supply their current
