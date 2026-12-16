@@ -1,0 +1,389 @@
+# Compiled graph and incremental collections
+
+Status: proposed implementation plan. No runtime changes in this commit.
+Base: Solve v0.4.1 (ca7eb0e).
+Branch: feat/compiled-graph-and-collections.
+
+## 1. Decision and scope
+
+Keep one independently scheduled GenServer per running controller, including
+collection children. Compile the work the coordinator must do, not the user
+callbacks themselves. Let each controller continue processing its own events,
+mailbox, dependency changes and exposure in its own process.
+
+There are two independently shippable changes:
+
+1. On a singleton value change, visit only dependents whose lifecycle may
+   need reconciliation. Keep direct value delivery to every live binding.
+2. For an edit to one existing collection row, send just the changed row to
+   eligible local dependents. Each callback still sees the complete ordered
+   collection. Retain the snapshot path for everything else.
+
+Do not implement either rejected alternative:
+
+- A: a single-process store would serialize controller callbacks and remove
+  independent PIDs, mailboxes, failure isolation and restart boundaries.
+- B: relaying every dependency through the app would make unrelated traffic
+  wait behind lifecycle work. It can also change the values a controller
+  observes before it stops.
+
+No new user API, configuration, graph syntax or public message format. Do not
+change subscription installation, retry budgets, teardown, supervisor policy
+or Lookup recovery in these changes. See section 8 for separate decisions.
+
+## 2. Invariants and evidence
+
+### Observable behavior to preserve
+
+- A local event addressed to a live controller PID does not wait for the app.
+  An established singleton stream works while the app is busy. Explicit
+  Solve.dispatch/4 still routes through the app; do not promise otherwise.
+- Controllers process their own mailboxes serially. Independent controllers
+  can make progress concurrently. No global barrier, worker pool, polling,
+  debounce, deduplication by source name or graph-wide transaction.
+- Preserve the current PID, app, generation and revision admission checks.
+  A changed PID matters even when its exposed value is exactly equal.
+- Keep eager lifecycle propagation in startup-rank order. A diamond join can
+  expose both intermediate and final replacements. Preserve both, including
+  their distinct PIDs, versions and subscriber notifications.
+- Preserve aliases as separate keys and deliveries. One graph edge does not
+  imply one binding. Do not batch keys into one deps_changed/3 invocation.
+- Keep full contexts for dynamic params/1 and collect/1. Do not infer purity
+  from a callback's return values or skip callback-only changes.
+- Preserve startup seeding, newer live handshakes, delayed confirmations,
+  bounded retries and successful bindings alongside failed ones.
+- Keep one collection writer: the app. A child reports its own value, never
+  patches another controller's collection. All callbacks see coherent values.
+- Keep raw subscriptions, Lookup, event routes, direct item updates and
+  remote recovery compatible. A warm Lookup read still makes zero app calls.
+
+### Why these changes first
+
+Isolated experiments against v0.4.1, OTP 29, four schedulers. These are local
+observations, not CI thresholds or production guarantees:
+
+- With 256 fixed singleton dependents, median coordinator reductions per edit
+  went from 14,437 to 86. Median convergence barely changed (92 to 86 us).
+  The goal is coordinator capacity, not a 168x end-to-end speedup.
+- With 4,000 rows and four unfiltered sums, one internal edit message shrank
+  from 46,941 to 29 flat words. Two runs of bench/runtime.exs reported median
+  convergence of 584/649 us with snapshots and 264/265 us with row edits.
+  The public message stayed about 226 KB in external-term representation.
+- A relay experiment lost the last value before retirement: the hook saw [1]
+  instead of [1, 2]. The direct path must survive a paused coordinator.
+- The graph and row-edit prototypes together passed all 273 existing tests.
+  The row experiment checked the sender's previous version only. That is not
+  proof of receiver state. Add receiver checks and recovery before enabling it.
+
+Reproduce the workloads in the repository. Do not depend on temporary copies
+or copy prototype state such as a persistent, app-wide last_edit field.
+
+## 3. Track G: compile the coordinator's work
+
+### G1. Lock down concurrency and routing before changing the runtime
+
+Add focused fixtures in test/solve/compiled_graph_test.exs. Keep global call
+counts in the synchronous test/solve/optimization_test.exs suite.
+
+- [ ] Start two independent source/sink pairs and capture PIDs before gating
+      anything. Prove a blocked handler in one branch does not stop events,
+      direct propagation or subscriber notifications in the other branch.
+- [ ] After a live subscription is established, suspend the app. Send 1 and 2
+      directly to a source. The sink's params stop it at 2. Observe both hook
+      values before resuming the app, then verify retirement. Do not call the
+      app while suspended. Always release gates in an after block.
+- [ ] Mix fixed, default, disabled, dynamic and collection consumers of one
+      source. Include a sink with two aliases and a separate collection input.
+      A function returning true is still dynamic. A literal collection still
+      needs collect/1. Verify callback arguments, order and counts.
+- [ ] Count coordinator reconciliation calls for a same-PID revision with N
+      fixed sinks and no other work. Expect zero visits after G2, not zero
+      deliveries. With K dynamic consumers expect K direct visits, independent
+      of N. Use unchanged sink exposures to isolate the source's work.
+- [ ] Cover source stop, restart, same-value replacement, a stale old PID,
+      pending and exhausted bindings, and a dynamic replacement feeding a
+      fixed sink. Retain the existing two-replacement diamond regression.
+
+Use explicit gates, versioned messages and per-process barriers. Do not infer
+ordering between independent senders or use elapsed time as a correctness test.
+First run the behavior tests on the base. Show that the work-count test fails
+for the expected extra visits before implementing G2.
+
+### G2. Build the plan once per app instance
+
+In lib/solve/runtime.ex, build_state/4 already receives the validated graph
+from Solve.DependencyGraph and normalizes ControllerSpec.default_params/1 to
+true. Build the additional index there, after normalization. This is startup
+compilation, not macro expansion: controllers/0 can vary between app starts.
+
+Keep the public result of Solve.DependencyGraph.compile/1 unchanged. Reuse its
+ordered, source-deduplicated dependents_map. Do not rebuild reverse edges or
+sort them a second time. Keep the existing per-key dependency_bindings for
+values, aliases, filters and subscriptions.
+
+For each singleton source, filter its ordered list once into a private
+revision_dependents index. Classify the dependent, not the producer:
+
+    Dependent spec                     Visit on singleton value change?
+    ---------------------------------- --------------------------------
+    Singleton, default or literal      No. Direct stream supplies data.
+    Singleton, nil or false literal    No. It remains inactive.
+    Singleton, unary params function   Yes. Re-evaluate the lifecycle.
+    Collection, any params             Yes. Keep normal reconciliation.
+
+For example, if cart feeds a fixed total, a dynamic checkout and a collection
+of lines, the full list is [total, checkout, lines] and the revision list is
+[checkout, lines]. Total still receives cart directly on every accepted change.
+
+- [ ] Derive ordered subsequences in O(vertices + edges) startup work. Store
+      names only, never PIDs, app params, snapshots or expanded child IDs.
+- [ ] Distinguish an intentionally empty list from an unknown case. Default
+      unknown cases to full reconciliation, not silence. Reuse unchanged lists
+      where useful. Measure the extra startup work and retained index size.
+- [ ] Test empty graphs, duplicate source aliases, mixed branches and two app
+      instances with different specs. Keep graph diagnostics unchanged.
+
+### G3. Select the list only at the accepted revision boundary
+
+- [ ] In Runtime.handle_info/2 for Solve.Update, retain admission checks and
+      update the target snapshot first. The app still needs that value for
+      startup, dynamic callbacks, lifecycle and subscription fallback.
+- [ ] For an accepted same-generation singleton revision only, traverse the
+      revision list. Do not traverse or filter the full list on the hot path.
+- [ ] For a child target {source, id}, refresh the authoritative collection
+      and traverse the full list for source. Fixed sinks still need snapshots
+      or edits from the app. Never classify a child as a singleton revision.
+- [ ] Keep startup, stop, crash, replacement, reattachment and every recursive
+      lifecycle change on their existing paths. A dynamic child replacement
+      must recurse through its full dependents, even on a pruned first hop.
+- [ ] Share the existing ordered traversal and early stop/error handling.
+      Never use a global visited set. Do not suppress the app's own stream,
+      alter a binding retry token or rely on another value change to recover.
+
+Exit: G1 passes, including exact delivery traces and zero fixed-sink visits.
+Update ARCHITECTURE.md with the two traversal rules. Track G can ship alone.
+
+## 4. Track C: one-row edits for local collection dependencies
+
+### C1. Specify the wire contract and build the reference tests
+
+Use test/solve/collection_delivery_test.exs for protocol tests. Extend existing
+hook, audit and optimization suites where they already own a contract.
+
+- [ ] Build a reference runner that sends only full :replace snapshots to a
+      second controller with identical initial dependencies and hook state.
+      Compare values, ID order, versions, hook inputs, private accumulators,
+      exposed changes and notifications at each step, not just the final sum.
+- [ ] Exercise one row, repeated edits, edits to different IDs, equal values,
+      exact 1 versus 1.0 IDs and values, false/nil IDs, aliases, empty sources,
+      filters crossing membership, reorders, churn, crash and same-ID restart.
+- [ ] Assert one compact message per eligible binding per publication, with
+      no surrounding items map, ID list or routes. Use a gated sink to inspect
+      messages. Structural changes and filtered bindings must still be full.
+- [ ] Combine a dynamic dependent, a new child, a retained child, two aliases
+      and an unrelated source in one turn. Check that the edit cannot escape
+      to another source, alias projection, later retry or replacement PID.
+- [ ] Capture a raw collection push and a Lookup update for the same edit.
+      Both must still carry the full snapshot and correct routes. A route-only
+      replacement must refresh event handles even when the data is equal.
+
+The compact-message tests should fail on the base; the reference behavior
+should already pass. Keep the existing snapshot path as the fallback oracle.
+
+### C2. Add receiver support before emitting edits
+
+Files: lib/solve/dependency_update.ex and lib/solve/controller.ex. Keep
+Solve.Update and Solve.Message unchanged. Proposed private representation:
+
+    %DependencyUpdate{
+      app: app_pid, key: binding_key, op: {:collection_edit, {0, r}},
+      id: id, value: exposed_row, version: {0, r + 1}
+    }
+
+Tagging the operation avoids enlarging every singleton message. The two
+versions are collection revisions, never the child's generation/revision.
+The row is a complete exposed map, not a field diff. Do not include events or
+routes. Keep standalone collection_put/4, delete and reorder semantics intact;
+a managed edit may replace an existing row only, never append a missing ID.
+
+- [ ] Derive eligible keys once from canonical unfiltered collection bindings.
+      Supply them to managed controllers at startup. Default to none for
+      standalone controllers. Do not infer eligibility from a map's shape.
+- [ ] In __handle_dependency_update_message__/2, check app, managed key,
+      valid version shapes, consecutive revisions and a plain row map. Ignore
+      foreign, malformed, duplicate and stale messages without user callbacks.
+- [ ] Require the installed binding version to equal the base and the exact
+      ID to exist. For a valid edit, replace just that item, retaining ids.
+      Reuse the existing collection put logic only after checking membership.
+- [ ] Install the value and version together. Follow the existing hook and
+      exposure path exactly once. deps_changed/3 sees a complete dependency
+      map, runs only for exact value changes and precedes expose/3. Preserve
+      equal-value version advances and the existing exposure schedule.
+- [ ] Keep the no-hook fast path. Do not introduce an O(rows) comparison,
+      filter pass, reorder check or collection rebuild for every row edit.
+      User callbacks that sum every row may still cost O(rows).
+
+### C3. Recover from a missing base without blocking the controller
+
+An ordinary managed stream is local, with one sender and one receiver. A gap
+is exceptional. A sender's last sent version is not a receiver acknowledgement.
+Update.newer?/2 alone cannot make a partial update safe.
+
+- [ ] For a valid newer edit with the wrong installed base or absent row,
+      retain the last coherent value and version. Do not run callbacks or
+      apply a partial result. Request a full snapshot asynchronously, even
+      if no subsequent edit occurs. Never call Solve.subscribe from here.
+- [ ] Keep at most one outstanding repair token per affected binding key.
+      Do not buffer edits or start a polling loop. While pending, do not
+      apply more partial edits to that key. Other keys and events continue.
+- [ ] Send the app the dependent target, PID, generation, key and token. In
+      Runtime.handle_info/2 verify the live record and resolve the unfiltered
+      source from the validated spec. Never trust a supplied source or create
+      subscriber interest. Ignore requests for retired or replaced targets.
+- [ ] Reply from the same app PID with the current accepted full collection,
+      its version and the token, e.g. op: {:collection_repair, token}. Bypass
+      sender-side last-sent suppression for this reply. No new registration,
+      per-revision history, retry chain or controller-to-controller RPC.
+- [ ] Accept only the matching reply for this app and key. Install a newer
+      snapshot through the normal :replace path. Clear a matching request
+      even if already current; never regress or replay a hook. A newer normal
+      full replacement also resolves the gap. Ignore obsolete repair tokens.
+      Retirement discards pending state; the next PID starts with a full seed.
+- [ ] Prove the ordering: edits the app sent before the repair reply are
+      represented in that snapshot; subsequent edits from that same sender
+      follow it. Recovery restores a current value, not a history of lost
+      events. Never coalesce normal in-order edits to obtain this behavior.
+
+Inject a missed revision with a controlled receiver. Test a gap followed by
+silence, a burst during repair, an intervening full replacement, stale tokens,
+retirement during repair and a blocked app with unrelated direct traffic.
+Assert one request per pending key, no partial exposure and no retained token.
+
+### C4. Enable the sender for the narrow safe case
+
+In lib/solve/runtime.ex, refresh_collection_value/2 knows the exact edited ID.
+Keep publish_collection/4 authoritative. Capture a small descriptor only when
+one accepted value change actually advances the collection revision:
+
+    {source_name, exact_id, previous_collection_version, new_version}
+
+Pass it through this reconciliation only. Prefer an explicit argument or a
+turn-scoped context, not persistent history. Match the source and both versions
+at delivery. A nested lifecycle change must never reuse irrelevant metadata.
+
+- [ ] In sync_snapshot_binding/5 preserve the unchanged-version fast path.
+      For a retained, local managed binding, use an edit only when the source
+      matches, filter is nil, the binding's last seeded/sent version is the
+      descriptor base, and the accepted version is its immediate successor.
+      Fetch the new row from the accepted items map, not the child process.
+- [ ] For all other changed bindings send the existing full :replace. This
+      includes filtered snapshots, inserts, deletes, reorders, crashes,
+      route-only changes, uncertain bases and changes without a descriptor.
+      New and restarted targets get full startup seeds, no duplicate message.
+- [ ] Continue advancing the per-key last sent version on either path. Leave
+      source materialization, raw notification, callback updates and lifecycle
+      decisions unchanged. Never add a per-edit acknowledgement round trip.
+- [ ] Test retained collection children and singletons together. One alias
+      can receive a compact edit while another receives a filtered snapshot.
+      Keep their existing binding order and independent version checks.
+
+Exit: C1-C4 pass, including the reference traces, forced repair, and the full
+public message checks. Document the single-writer rule and exceptions to full
+internal transport in ARCHITECTURE.md. Keep its description of public snapshots.
+
+## 5. Concurrency and performance validation
+
+Add repeatable fixtures, not machine-specific pass/fail thresholds.
+
+- [ ] Add bench/graph.exs. Compare 1, 16 and 256 fixed sinks, then mixed and
+      all-dynamic fan-out. Use unchanged sink exposures to isolate coordination
+      and a second case with changing exposures to measure the return traffic.
+- [ ] Run 1, 4 and 16 independent producers concurrently, each with its own
+      source and sinks. Include one gated branch. Use distinct payloads and
+      per-source sequence numbers. Check every expected delivery per key on
+      stable streams. Do not assert an ordering between different senders.
+- [ ] Measure direct PID dispatch separately from Solve.dispatch/4. Record
+      completed events/s, per-branch p50/p95 latency, coordinator and worker
+      reductions, queue peaks, drain time, startup and retained plan size.
+      Check slow consumers do not hide lost work or starve unrelated streams.
+- [ ] Extend bench/runtime.exs with an isolated internal message size sample
+      using :erts_debug.flat_size/1 and :erlang.external_size/1. Do not count
+      a raw push as the internal message. Neither metric is wire throughput.
+- [ ] Compare 1k/2k/4k rows, one/four sums, filters, unrelated ticks, reorders
+      and churn. Report publication and convergence from the same dispatch
+      origin; do not add them. Report Lookup installation separately.
+- [ ] Keep bench/lookup.exs as the negative control. A paused consumer still
+      queues full pushes. No claim of smaller public payloads or backpressure.
+- [ ] Record seed, OTP, Elixir, scheduler count, graph shape and sample count.
+      Use fresh owners, warmups, explicit teardown and queue checks. Compare
+      base and candidate with the same harness. Investigate extra startup,
+      heap, dynamic-only work or tail latency instead of hiding regressions.
+
+CI should check call counts, message shapes and sequence traces. Use the
+existing counts/2 tracing helper only in synchronous tests. For generated
+traces, log the seed and first differing operation. Test independence with
+message barriers, not by requiring a particular scheduler speed.
+
+## 6. Implementation and review order
+
+For each slice, write regressions first, demonstrate the missing behavior or
+excess work on the previous tree, then implement and rerun. Keep tests and
+implementation together in green commits. Do not weaken existing assertions
+merely because a private helper moved; preserve the behavior or cost measured.
+
+- [ ] 1. Concurrency contract fixtures and reproducible graph baseline (G1).
+- [ ] 2. Compiled revision traversal, operation counts and docs (G2-G3).
+- [ ] 3. Full-snapshot reference runner and collection baseline (C1).
+- [ ] 4. Private receiver, guarded repair and injected failure tests (C2-C3).
+- [ ] 5. Enable single-row delivery, differential tests and docs (C4).
+- [ ] 6. Run mixed-load comparisons and the CI matrix; record results.
+
+Review G and C independently. If G regresses, route ordinary revisions through
+full dependents_map again. If C regresses, stop emitting edits and use full
+replacements; keep the decoder until senders are gone. No persisted data or
+public protocol migration. This does not add in-place hot-upgrade support.
+
+## 7. Commands and completion criteria
+
+Run in the new worktree, using its own deps and _build directories. The two
+new test files and bench/graph.exs become available in their respective slices.
+
+    mix deps.get
+    mix test test/solve/{compiled_graph,collection_delivery}_test.exs
+    mix test test/solve/{dependency_graph,optimization}_test.exs
+    mix test test/solve/audit_regression_test.exs
+    mix test test/solve/{runtime_retry,dependency_attachment}_test.exs
+    mix test test/solve/{controller_deps_change,deps_changed_runtime}_test.exs
+    mix test test/solve/{solve_runtime,lookup,lookup_remote}_test.exs
+    ERL_FLAGS='+S 4:4' mix test --seed 77112 --max-cases 8
+    ./ci-tests.sh all
+    mix docs --warnings-as-errors
+    mix run bench/graph.exs
+    mix run bench/runtime.exs
+    mix run bench/lookup.exs
+    git diff --check main...HEAD
+
+Require the existing CI matrix in .github/workflows/ci.yml (OTP 27, 28, 29).
+All current tests and new regressions must pass. Check that the public graph
+result, callback schedule, direct dispatch, external envelopes, restart and
+subscription semantics are unchanged. Review ARCHITECTURE.md against the final
+code. Do not bump a version, tag or publish as part of this plan.
+
+## 8. Separate decisions, not prerequisites
+
+- Filtered edits: consider only after profiling. A row can enter or leave the
+  projection or change position. Keep full filtered snapshots until ordered
+  membership, equal-value version advances and filter costs are accounted for.
+- Lookup: keep public full snapshots for now. Any later incremental transport
+  needs negotiated capability and fallback, shared raw/Lookup ownership rules,
+  coherent values and event routes, resubscription after partition, staged
+  recovery, mixed-version peers and unsubscribe/reacquisition tests. Never
+  silently change the messages a raw subscriber on the same PID receives.
+- Monitor-only internal teardown: promising but orthogonal. Prove cleanup
+  during retirement, delayed DOWN, trapped exits and suspended sources first.
+  Public acknowledged unsubscribe is not a candidate for removal.
+- Source-owned binding installation: separately resolve explicit refusal,
+  delayed success and startup readiness before removing any retries. A pure
+  cast changed the first observable value in the startup probe.
+- Do not introduce pure computed nodes or silently merge controllers into
+  another process. That would require a separate user-facing API decision.
