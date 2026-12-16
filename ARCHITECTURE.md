@@ -76,6 +76,12 @@ Versions establish ordering per target/binding, not a transaction across the who
 The graph remains eventually consistent; independent upstream events can expose intermediate
 but valid snapshots.
 
+Lifecycle reconciliation follows changed branches eagerly. Even one root edit can replace
+a join twice: if both branches move from 0 to 1 and the join uses their sum as params, its
+subscribers see 1 and then 2. Stacked diamonds can multiply these replacements. When the
+aggregate is data rather than controller identity, keep params stable and derive the value in
+`expose/3` or `deps_changed/3`. This avoids replacing the controller, not intermediate values.
+
 ## Lifecycle and failure handling
 
 On startup the app reconciles sources in topological order. Params determine existence:
