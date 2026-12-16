@@ -290,21 +290,20 @@ defmodule Solve.Runtime do
     spec = Map.fetch!(state.controller_specs_by_name, name)
     {params, context} = reconciliation_inputs(spec, state)
     dependencies = if context, do: context.dependencies, else: %{}
-    previous = snapshot(name, state)
 
     case spec.variant do
       :singleton ->
+        previous = snapshot(name, state)
+
         case reconcile_target(name, spec, params, spec.callbacks, state, dependencies) do
           {:ok, state} -> {:ok, previous !== snapshot(name, state), state}
           stop -> stop
         end
 
       :collection ->
-        with {:ok, entries} <- collected_entries(spec, params, context),
-             {:ok, state} <- reconcile_items(spec, entries, state, dependencies) do
-          ids = Enum.map(entries, &elem(&1, 0))
-          state = materialize_collection(name, ids, state)
-          {:ok, previous !== snapshot(name, state), state}
+        with {:ok, entries, desired} <- collected_entries(spec, params, context),
+             {:ok, next} <- reconcile_items(spec, entries, desired, state, dependencies) do
+          finish_collection(name, entries, state, next)
         else
           {:error, reason} -> {:stop, reason, state}
           stop -> stop
@@ -325,9 +324,25 @@ defmodule Solve.Runtime do
   defp dependency_context(spec, state),
     do: %{dependencies: dependency_values(spec, state), app_params: state.app_params}
 
-  defp reconcile_items(spec, entries, state, dependencies) do
-    desired = MapSet.new(entries, &elem(&1, 0))
+  defp finish_collection(name, entries, state, next) do
+    # Starts and stops advance the generation. Retained children can only
+    # change their accepted value on a later update in the app mailbox.
+    if next.generation == state.generation and
+         same_live_order?(entries, state.sources[name].exposed_state.ids) do
+      {:ok, false, next}
+    else
+      {:ok, true, materialize_collection(name, entries, next)}
+    end
+  end
 
+  defp same_live_order?([{_, %{params: params}} | rest], ids) when params in [nil, false],
+    do: same_live_order?(rest, ids)
+
+  defp same_live_order?([{id, _} | rest], [id | ids]), do: same_live_order?(rest, ids)
+  defp same_live_order?([], []), do: true
+  defp same_live_order?(_, _), do: false
+
+  defp reconcile_items(spec, entries, desired, state, dependencies) do
     state =
       Enum.reduce(snapshot(spec.name, state).exposed_state.ids, state, fn id, acc ->
         if MapSet.member?(desired, id), do: acc, else: stop_target({spec.name, id}, acc)
@@ -692,24 +707,21 @@ defmodule Solve.Runtime do
   defp reset_attachment_budget(%{attachment_wait_us: @attachment_wait_us} = state), do: state
   defp reset_attachment_budget(state), do: %{state | attachment_wait_us: @attachment_wait_us}
 
-  defp materialize_collection(source, ids, state) do
-    entries =
-      Enum.flat_map(ids, fn id ->
+  defp materialize_collection(source, entries, state) do
+    {ids, items, routes} =
+      Enum.reduce(entries, {[], %{}, %{}}, fn {id, _}, {ids, items, routes} = acc ->
         case Map.get(state.targets, {source, id}) do
-          nil -> []
-          record -> [{id, record.snapshot.exposed_state}]
+          nil ->
+            acc
+
+          record ->
+            {[id | ids], Map.put(items, id, record.snapshot.exposed_state),
+             Map.put(routes, id, record.pid)}
         end
       end)
 
-    value = Collection.new(entries)
-    routes = Map.new(value.ids, &{&1, target_pid({source, &1}, state)})
-    old = Map.fetch!(state.sources, source)
-
-    if value !== old.exposed_state or routes !== old.routes do
-      publish_collection(old, value, routes, state)
-    else
-      state
-    end
+    value = %Collection{ids: Enum.reverse(ids), items: items}
+    publish_collection(state.sources[source], value, routes, state)
   end
 
   defp publish_collection(old, value, routes, state) do
@@ -733,8 +745,15 @@ defmodule Solve.Runtime do
 
   defp refresh_collection_value(_target, state), do: state
 
-  defp refresh_collection_item({source, _id}, state) do
-    materialize_collection(source, state.sources[source].exposed_state.ids, state)
+  defp refresh_collection_item({source, id}, state) do
+    old = state.sources[source]
+
+    publish_collection(
+      old,
+      Collection.delete(old.exposed_state, id),
+      Map.delete(old.routes, id),
+      state
+    )
   end
 
   defp refresh_collection_item(_target, state), do: state
@@ -998,7 +1017,8 @@ defmodule Solve.Runtime do
 
   defp schedule_pruning(state), do: state
 
-  defp collected_entries(_spec, params, _context) when params in [nil, false], do: {:ok, []}
+  defp collected_entries(_spec, params, _context) when params in [nil, false],
+    do: {:ok, [], MapSet.new()}
 
   defp collected_entries(spec, _params, context) do
     normalize_entries(spec.name, spec.collect.(context))
@@ -1016,7 +1036,7 @@ defmodule Solve.Runtime do
       end
     end)
     |> case do
-      {:ok, entries, _} -> {:ok, Enum.reverse(entries)}
+      {:ok, entries, seen} -> {:ok, Enum.reverse(entries), seen}
       error -> error
     end
   end

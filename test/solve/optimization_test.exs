@@ -48,6 +48,26 @@ defmodule Solve.OptimizationTest do
     def inactive_filter(_id, _value), do: true
   end
 
+  defmodule Recollect do
+    use Solve
+    @impl true
+    def controllers do
+      [
+        controller!(name: :catalog, module: Item),
+        controller!(
+          name: :rows,
+          module: Item,
+          variant: :collection,
+          dependencies: [:catalog],
+          collect: fn
+            %{dependencies: %{catalog: %{value: 0}}, app_params: entries} -> entries
+            %{dependencies: %{catalog: %{value: {_, entries}}}} -> entries
+          end
+        )
+      ]
+    end
+  end
+
   defmodule Refuses do
     use Solve.Controller
     @impl true
@@ -313,6 +333,71 @@ defmodule Solve.OptimizationTest do
     )
 
     await(fn -> attempts(app) == [4, 7, 7] end)
+  end
+
+  test "unchanged live rows skip materialization without skipping callbacks or bindings" do
+    entries = [{1, true}, {:off, false}, {1.0, true}]
+    app = start_supervised!({Recollect, name: nil, params: entries})
+    catalog = Solve.controller_pid(app, :catalog)
+    original = Solve.subscribe_snapshot(app, :rows, self())
+    assert original.exposed_state.ids === [1, 1.0]
+    row = original.routes[1]
+
+    collect = fn revision, entries ->
+      counts([{Solve.Runtime, :materialize_collection, 3}], fn ->
+        Controller.dispatch(catalog, :set, {revision, entries})
+        :sys.get_state(catalog)
+        :sys.get_state(app).sources.rows
+      end)
+    end
+
+    assert {^original, [0]} = collect.(1, entries)
+    callbacks = [{:off, nil}, {1, [callbacks: %{tag: :updated}]}, {1.0, true}]
+    assert {^original, [0]} = collect.(2, callbacks)
+    state = :sys.get_state(row)
+    assert state.callbacks == %{tag: :updated}
+    assert state.dependencies.catalog.value === {2, callbacks}
+
+    assert {reordered, [1]} = collect.(3, [{1.0, true}, {1, true}])
+    assert reordered.exposed_state.ids === [1.0, 1]
+    assert reordered.routes === original.routes
+    assert {replaced, [1]} = collect.(4, [{1.0, true}, {1, :new}])
+    assert replaced.exposed_state === reordered.exposed_state
+    refute replaced.routes[1] == row
+    assert replaced.routes[1.0] == original.routes[1.0]
+    assert {stopped, [1]} = collect.(5, [{1.0, false}, {1, :new}])
+    assert stopped.exposed_state.ids === [1]
+    assert stopped.routes == %{1 => replaced.routes[1]}
+  end
+
+  test "duplicate IDs fail validation before starting any collection child" do
+    Process.flag(:trap_exit, true)
+    entries = [{1, true}, {1.0, true}, {1, false}]
+
+    assert {{:error, {:duplicate_collected_id, :rows, 1}}, [1]} =
+             counts([{Item, :init, 2}], fn -> Recollect.start_link(name: nil, params: entries) end)
+  end
+
+  @tag :capture_log
+  test "a crashed row is removed before restart without rebuilding the survivors" do
+    entries = [{1, true}, {1.0, true}]
+    app = start_supervised!({Recollect, name: nil, params: entries})
+    original = Solve.subscribe_snapshot(app, :rows, self())
+
+    assert {_, [1]} =
+             counts([{Solve.Runtime, :materialize_collection, 3}], fn ->
+               Process.exit(original.routes[1], :kill)
+               assert_receive %Solve.Message{payload: %{controller_name: :rows} = stopped}, 1_000
+               assert stopped.exposed_state.ids === [1.0]
+               assert stopped.routes == %{1.0 => original.routes[1.0]}
+
+               assert_receive %Solve.Message{payload: %{controller_name: :rows} = restarted},
+                              1_000
+
+               assert restarted.exposed_state === original.exposed_state
+               assert restarted.routes[1.0] == original.routes[1.0]
+               refute restarted.routes[1] == original.routes[1]
+             end)
   end
 
   test "ordinary child revisions update one item without rematerializing the collection" do

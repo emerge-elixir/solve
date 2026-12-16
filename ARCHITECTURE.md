@@ -188,9 +188,12 @@ A backlog can delay an individual retry beyond its timer delay.
 
 The app already observes each collection child for lifecycle decisions. An ordinary
 accepted child value revision replaces one item in the collection snapshot, retaining
-its order and routes. Membership/order and lifecycle changes still materialize the
-collection. Filtered and unfiltered dependency values are derived exclusively from
-that accepted source snapshot and sent as versioned `:replace` dependency messages.
+its order and routes. After validating all collected entries, the app still reconciles
+callbacks and bindings for every running child. If no child started or stopped and the
+running IDs remain in the same order, it reuses the accepted snapshot. Otherwise it
+builds IDs, items and routes together. A crash removes the old item and route before
+restart. Filtered and unfiltered dependency values are derived exclusively from the
+accepted source snapshot and sent as versioned `:replace` dependency messages.
 
 Reconciliation avoids dependency projection for literal inactive params, and normalizes
 the built-in default params function once at runtime setup. Active reconciliation
