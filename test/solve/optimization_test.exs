@@ -485,7 +485,7 @@ defmodule Solve.OptimizationTest do
       pid = Solve.controller_pid(app, source)
 
       assert {_, [^expected]} =
-               counts([{Solve.Runtime, :reconcile_source, 2}], fn ->
+               counts([{Solve.Runtime, :reconcile_source, 3}], fn ->
                  Controller.dispatch(pid, :set, 7)
                  :sys.get_state(pid)
                  :sys.get_state(app)
@@ -498,6 +498,50 @@ defmodule Solve.OptimizationTest do
         end
       end
     end
+  end
+
+  test "same-instance singleton revisions do not rescan retained bindings" do
+    entries = for id <- 1..32, do: {id, true}
+    app = start_supervised!({Recollect, name: nil, params: entries})
+    catalog = Solve.controller_pid(app, :catalog)
+    before = :sys.get_state(app)
+    patterns = [{Solve.Runtime, :sync_binding, 6}]
+
+    collect = fn n, rows ->
+      counts(patterns, fn ->
+        Controller.dispatch(catalog, :set, {n, rows})
+        :sys.get_state(catalog)
+        :sys.get_state(app)
+      end)
+    end
+
+    changed = List.replace_at(entries, 0, {1, [callbacks: %{tag: :new}]})
+    assert {retained, [0]} = collect.(1, changed)
+    assert :sys.get_state(retained.targets[{:rows, 1}].pid).callbacks == %{tag: :new}
+
+    for {id, _} <- entries do
+      target = {:rows, id}
+      assert retained.targets[target].bindings === before.targets[target].bindings
+      child = :sys.get_state(retained.targets[target].pid)
+      assert child.dependencies.catalog.value === {1, changed}
+    end
+
+    assert {next, [2]} = collect.(2, [{0, true}, {1, :new} | tl(entries)])
+    refute next.targets[{:rows, 1}].pid == retained.targets[{:rows, 1}].pid
+    assert next.targets[{:rows, 0}].bindings.catalog.pid == catalog
+    assert next.targets[{:rows, 1}].bindings.catalog.pid == catalog
+
+    dynamic = start_supervised!({Fanout, name: nil})
+    source = Solve.controller_pid(dynamic, :root)
+
+    assert {_, [0]} =
+             counts(patterns, fn ->
+               Controller.dispatch(source, :set, 1)
+               :sys.get_state(source)
+               :sys.get_state(dynamic)
+             end)
+
+    assert :sys.get_state(Solve.controller_pid(dynamic, :constant)).dependencies.root.value == 1
   end
 
   test "retained literal singletons project only snapshot bindings due for delivery" do

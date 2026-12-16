@@ -51,6 +51,9 @@ After normalizing default params, the app compiles a second traversal for ordina
 singleton revisions. It keeps dynamic params and collection consumers in startup
 rank order. Fixed singletons get values directly; the coordinator still records
 its snapshot but does not revisit those edges. Only lists that differ are stored.
+On that first hop, dynamic params and collect still run. Retained targets
+keep their direct bindings and any pending retries without a binding scan.
+Callback changes still reach retained children; new targets attach normally.
 A collection child revision always uses the full source list. So do starts,
 stops, crashes and replacements, even those caused by a pruned traversal.
 This changes coordinator work, not the public graph or subscription topology.
@@ -220,8 +223,9 @@ ownership to another process. A backlog can delay a retry beyond its timer delay
 The app already observes each collection child for lifecycle decisions. An ordinary
 accepted child value revision replaces one item in the collection snapshot, retaining
 its order and routes. After validating all collected entries, the app still reconciles
-callbacks and bindings for every running child. If no child started or stopped and the
-running IDs remain in the same order, it reuses the accepted snapshot. Otherwise it
+callbacks for every running child and bindings on full traversals. If no child
+started or stopped and the running IDs remain in the same order, it reuses the
+accepted snapshot. Otherwise it
 builds IDs, items and routes together. A crash removes the old item and route before
 restart. All dependency values are derived from the accepted source snapshot.
 New targets start with full values and versions. Filters, membership, reorder,

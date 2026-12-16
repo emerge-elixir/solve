@@ -321,24 +321,27 @@ defmodule Solve.Runtime do
   defp reconcile_revision({source, _id}, state), do: reconcile_dependents(source, state)
 
   defp reconcile_revision(source, state) do
-    case state.revision_dependents do
-      %{^source => names} -> propagate(names, state)
-      _ -> reconcile_dependents(source, state)
-    end
+    names =
+      case state.revision_dependents do
+        %{^source => selected} -> selected
+        _ -> Map.fetch!(state.dependents_map, source)
+      end
+
+    propagate(names, state, :singleton_revision)
   end
 
   # Identity changes (including recursive replacements) always take every edge.
   defp reconcile_dependents(source, state),
-    do: propagate(Map.fetch!(state.dependents_map, source), state)
+    do: propagate(Map.fetch!(state.dependents_map, source), state, :full)
 
-  defp propagate(names, state) do
+  defp propagate(names, state, mode) do
     Enum.reduce_while(names, {:ok, state}, fn name, {:ok, acc} ->
-      name |> reconcile_changed_source(acc) |> continue_reconciling()
+      name |> reconcile_changed_source(acc, mode) |> continue_reconciling()
     end)
   end
 
-  defp reconcile_changed_source(name, state) do
-    case reconcile_source(name, state) do
+  defp reconcile_changed_source(name, state, mode) do
+    case reconcile_source(name, state, mode) do
       {:ok, true, next} -> reconcile_dependents(name, next)
       {:ok, false, next} -> {:ok, next}
       stop -> stop
@@ -348,23 +351,23 @@ defmodule Solve.Runtime do
   defp continue_reconciling({:ok, _} = result), do: {:cont, result}
   defp continue_reconciling(stop), do: {:halt, stop}
 
-  defp reconcile_source(name, state) do
+  defp reconcile_source(name, state, mode \\ :full) do
     spec = Map.fetch!(state.controller_specs_by_name, name)
     {params, context} = reconciliation_inputs(spec, state)
-    dependencies = context && context.dependencies
+    inputs = %{dependencies: context && context.dependencies, mode: mode, seed: nil}
 
     case spec.variant do
       :singleton ->
         previous = snapshot(name, state)
 
-        case reconcile_target(name, spec, params, spec.callbacks, state, dependencies) do
+        case reconcile_target(name, spec, params, spec.callbacks, state, inputs) do
           {:ok, state} -> {:ok, previous !== snapshot(name, state), state}
           stop -> stop
         end
 
       :collection ->
         with {:ok, entries, desired} <- collected_entries(spec, params, context),
-             {:ok, next} <- reconcile_items(spec, entries, desired, state, dependencies) do
+             {:ok, next} <- reconcile_items(spec, entries, desired, state, inputs) do
           finish_collection(name, entries, state, next)
         else
           {:error, reason} -> {:stop, reason, state}
@@ -410,14 +413,15 @@ defmodule Solve.Runtime do
   defp same_live_order?([], []), do: true
   defp same_live_order?(_, _), do: false
 
-  defp reconcile_items(spec, entries, desired, state, dependencies) do
+  defp reconcile_items(spec, entries, desired, state, inputs) do
     state =
       Enum.reduce(snapshot(spec.name, state).exposed_state.ids, state, fn id, acc ->
         if MapSet.member?(desired, id), do: acc, else: stop_target({spec.name, id}, acc)
       end)
 
     # The coordinator's accepted source versions are fixed for the whole batch.
-    seed = if entries != [], do: startup_seed(spec, state, dependencies)
+    seed = if entries != [], do: startup_seed(spec, state, inputs.dependencies)
+    inputs = %{inputs | seed: seed}
 
     Enum.reduce_while(entries, {:ok, state}, fn {id, opts}, {:ok, acc} ->
       case reconcile_target(
@@ -426,8 +430,7 @@ defmodule Solve.Runtime do
              opts.params,
              Map.merge(spec.callbacks, opts.callbacks),
              acc,
-             dependencies,
-             seed
+             inputs
            ) do
         {:ok, next} -> {:cont, {:ok, next}}
         stop -> {:halt, stop}
@@ -435,7 +438,7 @@ defmodule Solve.Runtime do
     end)
   end
 
-  defp reconcile_target(target, spec, params, callbacks, state, dependencies, seed \\ nil) do
+  defp reconcile_target(target, spec, params, callbacks, state, inputs) do
     current = Map.get(state.targets, target)
 
     cond do
@@ -451,10 +454,15 @@ defmodule Solve.Runtime do
             state
           end
 
-        {:ok, sync_bindings(target, state, false, dependencies)}
+        # Only the first hop of a singleton revision is already covered by
+        # direct subscriptions. A replacement below starts a full traversal.
+        case inputs.mode do
+          :singleton_revision -> {:ok, state}
+          :full -> {:ok, sync_bindings(target, state, false, inputs.dependencies)}
+        end
 
       true ->
-        seed = seed || startup_seed(spec, state, dependencies)
+        seed = inputs.seed || startup_seed(spec, state, inputs.dependencies)
         start_target(target, spec, params, callbacks, state, seed)
     end
   end
