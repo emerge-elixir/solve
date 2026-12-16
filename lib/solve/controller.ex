@@ -280,6 +280,10 @@ defmodule Solve.Controller do
       end
 
       @impl GenServer
+      def handle_cast({:confirm_dependency, target, ref}, server_state) do
+        Solve.Controller.__confirm_dependency__(target, ref, server_state)
+      end
+
       def handle_cast({:update_callbacks, callbacks}, server_state) do
         Solve.Controller.__handle_callbacks_update__(callbacks, server_state)
       end
@@ -634,6 +638,22 @@ defmodule Solve.Controller do
       _other_subscription ->
         {:reply, :failed, server_state}
     end
+  end
+
+  @doc false
+  def __confirm_dependency__(target, ref, state) do
+    case state.subscribers[ref] do
+      %{subscriber: subscriber, kind: {:dependency, key}} when is_pid(state.solve_app) ->
+        send(
+          state.solve_app,
+          {:dependency_attached, target, subscriber, key, ref, __snapshot__(state)}
+        )
+
+      _ ->
+        :ok
+    end
+
+    {:noreply, state}
   end
 
   @doc false
