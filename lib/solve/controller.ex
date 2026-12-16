@@ -161,6 +161,7 @@ defmodule Solve.Controller do
   require Logger
   alias Solve.Collection
   alias Solve.DependencyUpdate
+  alias Solve.SubscriberIndex
   alias Solve.Update
 
   @genserver_start_options [:name, :timeout, :debug, :spawn_opt, :hibernate_after]
@@ -604,6 +605,7 @@ defmodule Solve.Controller do
          dependency_versions: Keyword.get(opts, :dependency_versions, %{}),
          deps_changed?: deps_changed?,
          subscribers: %{},
+         subscription_refs_by_pid: %{},
          subscriber_monitor_refs_by_pid: %{},
          external_subscription_refs_by_pid: %{}
        }}
@@ -1017,14 +1019,22 @@ defmodule Solve.Controller do
   end
 
   defp put_subscription(server_state, subscription_ref, subscriber, kind) do
-    monitor_ref =
-      Map.get_lazy(server_state.subscriber_monitor_refs_by_pid, subscriber, fn ->
-        Process.monitor(subscriber)
-      end)
+    {monitors, refs} =
+      SubscriberIndex.put(
+        server_state.subscriber_monitor_refs_by_pid,
+        server_state.subscription_refs_by_pid,
+        subscriber,
+        subscription_ref
+      )
 
-    server_state
-    |> put_in([:subscribers, subscription_ref], %{subscriber: subscriber, kind: kind})
-    |> put_in([:subscriber_monitor_refs_by_pid, subscriber], monitor_ref)
+    entry = %{subscriber: subscriber, kind: kind}
+
+    %{
+      server_state
+      | subscribers: Map.put(server_state.subscribers, subscription_ref, entry),
+        subscriber_monitor_refs_by_pid: monitors,
+        subscription_refs_by_pid: refs
+    }
   end
 
   defp delete_subscription(%{subscribers: subscribers} = server_state, subscription_ref) do
@@ -1042,43 +1052,39 @@ defmodule Solve.Controller do
               server_state.external_subscription_refs_by_pid
           end
 
-        monitor_refs =
-          retain_subscriber_monitor(
-            subscribers,
+        {monitors, refs} =
+          SubscriberIndex.delete(
+            server_state.subscriber_monitor_refs_by_pid,
+            server_state.subscription_refs_by_pid,
             subscriber,
-            server_state.subscriber_monitor_refs_by_pid
+            subscription_ref
           )
 
         %{
           server_state
           | subscribers: subscribers,
-            subscriber_monitor_refs_by_pid: monitor_refs,
+            subscriber_monitor_refs_by_pid: monitors,
+            subscription_refs_by_pid: refs,
             external_subscription_refs_by_pid: external_refs
         }
     end
   end
 
-  defp retain_subscriber_monitor(subscribers, subscriber, monitor_refs) do
-    if Enum.any?(subscribers, fn {_ref, entry} -> entry.subscriber == subscriber end) do
-      monitor_refs
-    else
-      {ref, remaining} = Map.pop(monitor_refs, subscriber)
-      if ref, do: Process.demonitor(ref, [:flush])
-      remaining
-    end
-  end
-
-  defp remove_subscriber(%{subscribers: subscribers} = server_state, subscriber) do
-    {monitor, monitors} = Map.pop(server_state.subscriber_monitor_refs_by_pid, subscriber)
-    if monitor, do: Process.demonitor(monitor, [:flush])
+  defp remove_subscriber(state, subscriber) do
+    {owned, monitors, refs} =
+      SubscriberIndex.pop_down(
+        state.subscriber_monitor_refs_by_pid,
+        state.subscription_refs_by_pid,
+        subscriber
+      )
 
     %{
-      server_state
-      | subscribers:
-          Map.reject(subscribers, fn {_ref, entry} -> entry.subscriber == subscriber end),
+      state
+      | subscribers: Map.drop(state.subscribers, owned),
         subscriber_monitor_refs_by_pid: monitors,
+        subscription_refs_by_pid: refs,
         external_subscription_refs_by_pid:
-          Map.delete(server_state.external_subscription_refs_by_pid, subscriber)
+          Map.delete(state.external_subscription_refs_by_pid, subscriber)
     }
   end
 

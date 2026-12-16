@@ -248,8 +248,11 @@ controller is the caller or the requested subscriber. This is rejected before re
 not treated as a timeout. `Solve.Lookup.solve` returns the same error without installing a
 ref, retry or recovery interest. Controller callbacks should use their state argument instead.
 
-Subscriber monitors remove registrations after subscriber death. Waiting registrations for absent
-collection IDs remain intentionally, so those subscribers receive a future start notification.
+The app indexes targets by subscriber PID and each controller indexes subscription refs by PID.
+A PID shares one monitor across its registrations in each process. The reverse index stores a
+single key directly, using a set only for multiple keys. Last removal releases the monitor;
+a matching DOWN removes only that PID's registrations and pending attachments. Registrations
+for absent collection IDs remain intentionally, so subscribers receive a future start notification.
 Raw subscribers implementing their own cache should compare versions across lifecycle messages;
 `Solve.Lookup` handles this automatically.
 

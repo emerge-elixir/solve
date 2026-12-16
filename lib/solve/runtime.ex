@@ -7,6 +7,7 @@ defmodule Solve.Runtime do
   alias Solve.DependencyGraph
   alias Solve.DependencyUpdate
   alias Solve.Message
+  alias Solve.SubscriberIndex
   alias Solve.Update
 
   @restart_limit 3
@@ -250,6 +251,7 @@ defmodule Solve.Runtime do
       sources: sources,
       events: events,
       subscribers: %{},
+      subscriber_targets: %{},
       subscriber_monitors: %{},
       pending_attachments: %{},
       attachment_wait_us: @attachment_wait_us,
@@ -929,12 +931,15 @@ defmodule Solve.Runtime do
     subscribers =
       Map.update(state.subscribers, target, MapSet.new([subscriber]), &MapSet.put(&1, subscriber))
 
-    monitors =
-      Map.put_new_lazy(state.subscriber_monitors, subscriber, fn ->
-        Process.monitor(subscriber)
-      end)
+    {monitors, targets} =
+      SubscriberIndex.put(state.subscriber_monitors, state.subscriber_targets, subscriber, target)
 
-    %{state | subscribers: subscribers, subscriber_monitors: monitors}
+    %{
+      state
+      | subscribers: subscribers,
+        subscriber_targets: targets,
+        subscriber_monitors: monitors
+    }
   end
 
   defp subscribed?(target, subscriber, state) do
@@ -942,44 +947,42 @@ defmodule Solve.Runtime do
   end
 
   defp unregister_subscriber(target, subscriber, state) do
-    remaining = Map.get(state.subscribers, target, MapSet.new()) |> MapSet.delete(subscriber)
+    if subscribed?(target, subscriber, state) do
+      {monitors, targets} =
+        SubscriberIndex.delete(
+          state.subscriber_monitors,
+          state.subscriber_targets,
+          subscriber,
+          target
+        )
+
+      state = %{state | subscriber_monitors: monitors, subscriber_targets: targets}
+      drop_registration(target, subscriber, state)
+    else
+      state
+    end
+  end
+
+  defp remove_subscriber(subscriber, state) do
+    {owned, monitors, targets} =
+      SubscriberIndex.pop_down(state.subscriber_monitors, state.subscriber_targets, subscriber)
+
+    state = %{state | subscriber_monitors: monitors, subscriber_targets: targets}
+    Enum.reduce(owned, state, &drop_registration(&1, subscriber, &2))
+  end
+
+  defp drop_registration(target, subscriber, state) do
+    remaining = MapSet.delete(state.subscribers[target], subscriber)
 
     subscribers =
       if MapSet.size(remaining) == 0,
         do: Map.delete(state.subscribers, target),
         else: Map.put(state.subscribers, target, remaining)
 
-    monitors =
-      if Enum.any?(subscribers, fn {_, members} -> MapSet.member?(members, subscriber) end) do
-        state.subscriber_monitors
-      else
-        {ref, monitors} = Map.pop(state.subscriber_monitors, subscriber)
-        if ref, do: Process.demonitor(ref, [:flush])
-        monitors
-      end
-
     %{
       state
       | subscribers: subscribers,
-        subscriber_monitors: monitors,
         pending_attachments: Map.delete(state.pending_attachments, {target, subscriber})
-    }
-  end
-
-  defp remove_subscriber(subscriber, state) do
-    subscribers =
-      Enum.reduce(state.subscribers, %{}, fn {target, members}, acc ->
-        remaining = MapSet.delete(members, subscriber)
-        if MapSet.size(remaining) == 0, do: acc, else: Map.put(acc, target, remaining)
-      end)
-
-    pending = Map.reject(state.pending_attachments, fn {{_, pid}, _} -> pid == subscriber end)
-
-    %{
-      state
-      | subscribers: subscribers,
-        subscriber_monitors: Map.delete(state.subscriber_monitors, subscriber),
-        pending_attachments: pending
     }
   end
 

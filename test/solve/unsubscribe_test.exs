@@ -630,6 +630,47 @@ defmodule Solve.UnsubscribeTest do
     end
   end
 
+  test "subscriber DOWN removes only that PID's targets and refs across a disconnect wave" do
+    app = app()
+    source = Solve.controller_pid(app, :source)
+    Solve.subscribe(app, :source)
+    Solve.subscribe(app, {:items, 1.0})
+    before = :sys.get_state(app)
+    controller = :sys.get_state(source)
+    clients = for _ <- 1..50, do: spawn(fn -> Process.sleep(:infinity) end)
+    on_exit(fn -> Enum.each(clients, &Process.exit(&1, :kill)) end)
+
+    for {pid, id} <- Enum.with_index(clients, 1) do
+      for target <- [:source, :source, {:items, id}, {:items, 1.0}] do
+        Solve.subscribe(app, target, pid)
+      end
+
+      {:ok, _, _} = Controller.subscribe_dependency(source, pid, :input)
+      {:ok, _, _} = Controller.subscribe_with(source, pid, &Function.identity/1)
+    end
+
+    first = hd(clients)
+
+    assert :sys.get_state(app).subscriber_targets[first] ==
+             MapSet.new([:source, {:items, 1}, {:items, 1.0}])
+
+    assert MapSet.size(:sys.get_state(source).subscription_refs_by_pid[first]) == 3
+    assert :ok = Solve.unsubscribe(app, {:items, 1}, first)
+    assert :ok = Solve.unsubscribe(app, :source, first)
+    assert :sys.get_state(app).subscriber_targets[first] === {:items, 1.0}
+    assert MapSet.size(:sys.get_state(source).subscription_refs_by_pid[first]) == 2
+
+    Enum.each(clients, &Process.exit(&1, :kill))
+    eventually(fn -> :sys.get_state(app).subscriber_monitors == before.subscriber_monitors end)
+    eventually(fn -> :sys.get_state(source).subscribers == controller.subscribers end)
+    assert :sys.get_state(app).subscriber_targets == before.subscriber_targets
+    assert :sys.get_state(app).subscribers == before.subscribers
+    assert :sys.get_state(source).subscription_refs_by_pid == controller.subscription_refs_by_pid
+
+    assert :sys.get_state(source).subscriber_monitor_refs_by_pid ==
+             controller.subscriber_monitor_refs_by_pid
+  end
+
   test "subscription churn leaves no retained targets, monitors, or retry entries" do
     app = app()
     worker = worker()
@@ -645,6 +686,7 @@ defmodule Solve.UnsubscribeTest do
     state = :sys.get_state(app)
     assert state.subscribers == baseline.subscribers
     assert state.subscriber_monitors == baseline.subscriber_monitors
+    assert state.subscriber_targets == baseline.subscriber_targets
     assert state.pending_attachments == baseline.pending_attachments
     assert Map.keys(state.targets) |> Enum.sort() == Map.keys(baseline.targets) |> Enum.sort()
     assert Process.info(app, :monitors) |> elem(1) |> length() == map_size(baseline.targets)
