@@ -55,6 +55,40 @@ defmodule Solve.OptimizationTest do
     def inactive_filter(_id, _value), do: true
   end
 
+  defmodule Fanout do
+    use Solve
+    @impl true
+    def controllers do
+      fixed =
+        for i <- 1..32 do
+          controller!(
+            name: :"fixed_#{i}",
+            module: Item,
+            dependencies: [left: :root, right: :root]
+          )
+        end
+
+      [
+        controller!(name: :root, module: Item),
+        controller!(name: :off, module: Item, params: false, dependencies: [:root]),
+        controller!(
+          name: :constant,
+          module: Item,
+          params: fn _ -> true end,
+          dependencies: [:root]
+        ),
+        controller!(
+          name: :rows,
+          module: Item,
+          variant: :collection,
+          collect: fn _ -> [] end,
+          dependencies: [:root]
+        )
+        | fixed
+      ]
+    end
+  end
+
   defmodule Recollect do
     use Solve
     @impl true
@@ -443,6 +477,27 @@ defmodule Solve.OptimizationTest do
     Controller.dispatch(source, :set, 2)
     :sys.get_state(source)
     assert %{left: %{value: 2}, right: %{value: 2}} = :sys.get_state(sink).dependencies
+  end
+
+  test "ordinary singleton revisions visit only lifecycle consumers, not fixed sinks" do
+    for {module, source, expected} <- [{Graph, :tick, 0}, {Fanout, :root, 2}] do
+      app = start_supervised!({module, name: nil})
+      pid = Solve.controller_pid(app, source)
+
+      assert {_, [^expected]} =
+               counts([{Solve.Runtime, :reconcile_source, 2}], fn ->
+                 Controller.dispatch(pid, :set, 7)
+                 :sys.get_state(pid)
+                 :sys.get_state(app)
+               end)
+
+      if module == Fanout do
+        for i <- 1..32 do
+          sink = Solve.controller_pid(app, :"fixed_#{i}")
+          assert :sys.get_state(sink).dependencies == %{left: %{value: 7}, right: %{value: 7}}
+        end
+      end
+    end
   end
 
   test "retained literal singletons project only snapshot bindings due for delivery" do

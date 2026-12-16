@@ -47,6 +47,15 @@ reconciliation. If sorting stalls, every unresolved node depends on another unre
 Following those edges to the first repeated node yields a closed cycle without revisiting
 already sorted chains.
 
+After normalizing default params, the app compiles a second traversal for ordinary
+singleton revisions. It keeps dynamic params and collection consumers in startup
+rank order. Fixed singletons get values directly; the coordinator still records
+its snapshot but does not revisit those edges. Only lists that differ are stored.
+A collection child revision always uses the full source list. So do starts,
+stops, crashes and replacements, even those caused by a pruned traversal.
+This changes coordinator work, not the public graph or subscription topology.
+An established direct stream can advance while the coordinator is busy.
+
 ## Versions and message ordering
 
 Runtime item updates carry optional public `%Solve.Update{}` metadata:

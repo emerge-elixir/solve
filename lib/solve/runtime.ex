@@ -111,7 +111,7 @@ defmodule Solve.Runtime do
              Update.newer?(update.version, current.version) do
           state = put_in(state.targets[update.controller_name].snapshot, update)
           state = refresh_collection_value(update.controller_name, state)
-          noreply(reconcile_dependents(source_name(update.controller_name), state))
+          noreply(reconcile_revision(update.controller_name, state))
         else
           {:noreply, state}
         end
@@ -270,6 +270,7 @@ defmodule Solve.Runtime do
       app_params: params,
       generation: 0,
       targets: %{},
+      revision_dependents: revision_dependents(graph.dependents_map, specs),
       target_by_monitor: %{},
       sources: sources,
       events: events,
@@ -293,9 +294,36 @@ defmodule Solve.Runtime do
     end)
   end
 
-  defp reconcile_dependents(source, state) do
-    Enum.reduce_while(Map.get(state.dependents_map, source, []), {:ok, state}, fn name,
-                                                                                  {:ok, acc} ->
+  # Singleton values already flow directly. Only dynamic params and collections
+  # need the coordinator on a revision. Store just the lists that differ.
+  defp revision_dependents(dependents, specs) do
+    for {source, names} <- dependents,
+        names != [],
+        specs[source].variant == :singleton,
+        selected = Enum.reject(names, &fixed_singleton?(specs[&1])),
+        selected != names,
+        into: %{},
+        do: {source, selected}
+  end
+
+  defp fixed_singleton?(%{variant: :singleton, params: params}), do: not is_function(params)
+  defp fixed_singleton?(_spec), do: false
+
+  defp reconcile_revision({source, _id}, state), do: reconcile_dependents(source, state)
+
+  defp reconcile_revision(source, state) do
+    case state.revision_dependents do
+      %{^source => names} -> propagate(names, state)
+      _ -> reconcile_dependents(source, state)
+    end
+  end
+
+  # Identity changes (including recursive replacements) always take every edge.
+  defp reconcile_dependents(source, state),
+    do: propagate(Map.fetch!(state.dependents_map, source), state)
+
+  defp propagate(names, state) do
+    Enum.reduce_while(names, {:ok, state}, fn name, {:ok, acc} ->
       name |> reconcile_changed_source(acc) |> continue_reconciling()
     end)
   end
