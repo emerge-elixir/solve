@@ -1,6 +1,7 @@
 # Compiled graph and incremental collections
 
-Status: implemented and validated locally. See section 9 for results.
+Status: implemented and validated locally. Section 9 covers the first pass.
+Section 10 extends it to retained bindings, structural changes and filters.
 Base: Solve v0.4.1 (ca7eb0e).
 Branch: feat/compiled-graph-and-collections.
 
@@ -371,9 +372,9 @@ code. Do not bump a version, tag or publish as part of this plan.
 
 ## 8. Separate decisions, not prerequisites
 
-- Filtered edits: consider only after profiling. A row can enter or leave the
-  projection or change position. Keep full filtered snapshots until ordered
-  membership, equal-value version advances and filter costs are accounted for.
+- Filtered edits: deferred in the first pass. Section 10 extends C1-C4 for
+  stable membership after profiling. It supersedes the unfiltered-only rule
+  above. Membership changes and reorders still use full projections.
 - Lookup: keep public full snapshots for now. Any later incremental transport
   needs negotiated capability and fallback, shared raw/Lookup ownership rules,
   coherent values and event routes, resubscription after partition, staged
@@ -449,3 +450,66 @@ p50 was 420 vs 416 us, but p95 varied (458-621 vs 467-1211 us). Reorder and
 churn medians were 3902 vs 4564 and 4820 vs 5152 us. Their app reductions
 changed by less than 1%. These noisy cases merit further profiling; do not
 extrapolate ordinary row-edit gains to structural or filtered workloads.
+
+## 10. Follow-up: retained bindings and collection work
+
+Comparison base: aa9b11a, not v0.4.1. Same independent processes, direct
+singleton streams, eager lifecycle order and public snapshots as before.
+
+- [x] Skip binding scans for retained targets on the first hop of a singleton
+      revision. Still run dynamic params, collect and callback updates. New
+      targets attach normally. Recursion after an identity change is full.
+      With 32 retained children there are zero binding visits. Adding one
+      and replacing another visits exactly those two bindings.
+- [x] Validate the full collected list before touching children. Record the
+      IDs that retire, start or change identity. Update only their item and
+      route entries, preserving exact running order. A reorder touches no
+      item or route entries. A mixed five-ID change touches five.
+- [x] For a retained fixed singleton, test the edited row before and after
+      against each deterministic filter. Two inclusions send a normal edit.
+      Two exclusions send the ID and versions, not the row. The receiver
+      verifies absence and advances the fence, running exposure but not the
+      hook. Any mismatch repairs with that key's full filtered projection.
+- [x] Keep full snapshots for filter entry/exit, dynamic filtered inputs,
+      structural changes and uncertain bases. Build full projections in ID
+      order with a tail-recursive loop. No persistent projection cache.
+- [x] Compare fixed and dynamic filter histories, exact IDs, versions and
+      exposures at every step. Cover quiet gaps after missed entry, invalid
+      exclusions and gated delivery. A separate local 500-operation probe
+      (exsss seed 77112,243,57) matched aa9b11a on values, hook histories,
+      versions, exposure counts and changed route IDs.
+
+Use the commands in section 9 and the updated bench/runtime.exs in both
+checkouts. Median of five alternating runs on Elixir 1.20.4 / OTP 29.1.1,
+four schedulers. Same warmups and sample counts as section 9. The filtered
+case keeps the edited row visible; crossing alternates exit and entry.
+
+    Coordinator reductions per event           aa9b11a    follow-up
+    256 fixed singleton consumers                   60           61
+    256 consumers, half dynamic                  10187         6217
+    256 dynamic consumers                        20299        12363
+    4000 rows, one unfiltered sum                 1074         1076
+    4000 rows, four unfiltered sums               1419         1439
+    4000 rows, filtered                          23217          902
+    4000 rows, crossing                          23848        13818
+    4000 rows, reorder                          283889        86922
+    4000 rows, churn                            284410        92149
+
+    Convergence p50 / p95 (us), 4000 rows      aa9b11a    follow-up
+    Filtered                                 429 / 1144    148 / 191
+    Crossing                                 436 /  885    395 / 436
+    Reorder                                 4698 / 6094   2522 / 3567
+    Churn                                   5541 / 7028   2876 / 3749
+
+With half the rows visible, the internal filtered message shrank from 47445
+external-term bytes to 175 for inclusion or 170 for exclusion. The raw push
+remained 226018 bytes. All 21 scenarios made zero app calls for 100 warm
+reads. In the Lookup control, both gated owners queued all 20 pushes.
+
+Timing varied across runs. For example, crossing p95 ranged from 455 to
+1558 us before and 424 to 1068 us after. With 16 producers and eight changing
+sinks each, throughput went from 218616 to 217133 events/s direct and 221261
+to 232304 via the app. No general throughput or startup claim.
+
+All 292 tests passed locally on the three pairs in section 9 with the same
+seed and scheduler settings. The exact CI patch releases remain for CI.
