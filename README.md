@@ -44,7 +44,7 @@ Add `solve` to your dependencies:
 ```elixir
 def deps do
   [
-    {:solve, "~> 0.4.0"}
+    {:solve, "~> 0.4.1"}
   ]
 end
 ```
