@@ -89,6 +89,47 @@ defmodule Solve.OptimizationTest do
     end
   end
 
+  defmodule MixedBindings do
+    use Solve
+    @impl true
+    def controllers do
+      aliases = for i <- 1..32, do: {:"alias_#{i}", :tick}
+      unrelated = [other: collection(:other)] ++ aliases
+
+      [
+        controller!(name: :tick, module: Item),
+        controller!(
+          name: :rows,
+          module: Item,
+          variant: :collection,
+          collect: fn _ -> [one: true] end
+        ),
+        controller!(
+          name: :other,
+          module: Item,
+          variant: :collection,
+          collect: fn _ -> [two: true] end
+        ),
+        controller!(
+          name: :sink,
+          module: Item,
+          dependencies:
+            [left: collection(:rows)] ++ unrelated ++ [right: collection(:rows, &Graph.keep/2)]
+        ),
+        controller!(
+          name: :copies,
+          module: Item,
+          variant: :collection,
+          dependencies: [view: collection(:rows)] ++ unrelated,
+          collect: fn %{dependencies: %{view: view, other: other, alias_32: tick}} ->
+            size = if view.items.one.value == 2, do: 17, else: 16
+            for i <- 1..size, do: {i, {other.items.two.value, tick.value}}
+          end
+        )
+      ]
+    end
+  end
+
   defmodule Recollect do
     use Solve
     @impl true
@@ -159,6 +200,23 @@ defmodule Solve.OptimizationTest do
     def controllers do
       Enum.map([:a, :b, :c], &controller!(name: &1, module: Refuses)) ++
         [controller!(name: :sink, module: Item, dependencies: [:a, :b, :c])]
+    end
+  end
+
+  defmodule PendingWithRows do
+    use Solve
+    @impl true
+    def controllers do
+      [
+        controller!(name: :source, module: Refuses),
+        controller!(
+          name: :rows,
+          module: Item,
+          variant: :collection,
+          collect: fn _ -> [one: true] end
+        ),
+        controller!(name: :sink, module: Item, dependencies: [:source, view: collection(:rows)])
+      ]
     end
   end
 
@@ -542,6 +600,69 @@ defmodule Solve.OptimizationTest do
              end)
 
     assert :sys.get_state(Solve.controller_pid(dynamic, :constant)).dependencies.root.value == 1
+  end
+
+  test "a row revision visits only its own ordered aliases on retained targets" do
+    app = start_supervised!({MixedBindings, name: nil})
+    before = :sys.get_state(app)
+    row = before.targets[{:rows, :one}].pid
+    sink = before.targets.sink.pid
+
+    patterns = [
+      {Solve.Runtime, :sync_single_binding, 5},
+      {Solve.Runtime, :sync_snapshot_binding, 5}
+    ]
+
+    change = fn value ->
+      counts(patterns, fn ->
+        Controller.dispatch(row, :set, value)
+        :sys.get_state(row)
+        :sys.get_state(app)
+      end)
+    end
+
+    :sys.suspend(sink)
+
+    try do
+      {current, visits} = change.(1)
+      assert visits == [0, 18]
+
+      assert {:messages, [%DependencyUpdate{key: :left}, %DependencyUpdate{key: :right}]} =
+               Process.info(sink, :messages)
+
+      for id <- 1..16 do
+        target = {:copies, id}
+        record = current.targets[target]
+        assert record.bindings.alias_32 === before.targets[target].bindings.alias_32
+        assert record.bindings.other === before.targets[target].bindings.other
+        assert :sys.get_state(record.pid).dependencies.view.items.one.value == 1
+      end
+    after
+      :sys.resume(sink)
+    end
+
+    # The new child still installs all of its direct streams and startup seeds.
+    {next, visits} = change.(2)
+    assert visits == [32, 20]
+    fresh = next.targets[{:copies, 17}]
+    assert fresh.bindings.alias_32.pid == before.targets.tick.pid
+    assert :sys.get_state(fresh.pid).dependencies.view.items.one.value == 2
+    assert :sys.get_state(fresh.pid).dependencies.other.items.two.value == 0
+  end
+
+  test "a collection revision cannot reset or cancel an unrelated failed attachment" do
+    app = start_supervised!({PendingWithRows, name: nil})
+    source = Solve.controller_pid(app, :source)
+    row = Solve.controller_pid(app, {:rows, :one})
+    await(fn -> :sys.get_state(app).targets.sink.binding_retry.timer == nil end)
+    retry = :sys.get_state(app).targets.sink.binding_retry
+    assert retry.sources.source.pid == source
+    Controller.dispatch(row, :set, 7)
+    :sys.get_state(row)
+    current = :sys.get_state(app).targets.sink
+    assert current.binding_retry === retry
+    assert :sys.get_state(source).state.attempts == 4
+    assert :sys.get_state(current.pid).dependencies.view.items.one.value == 7
   end
 
   test "retained literal singletons project only snapshot bindings due for delivery" do

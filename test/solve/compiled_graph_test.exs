@@ -128,6 +128,47 @@ defmodule Solve.CompiledGraphTest do
     end
   end
 
+  defmodule RowJoin do
+    use Solve
+    @impl true
+    def controllers do
+      [
+        controller!(
+          name: :rows,
+          module: Source,
+          variant: :collection,
+          collect: fn _ -> [one: true] end
+        ),
+        controller!(
+          name: :gate,
+          module: Source,
+          dependencies: [view: collection(:rows)],
+          params: fn ctx -> {:identity, ctx.dependencies.view.items.one.value} end
+        ),
+        controller!(name: :join, module: Source, dependencies: [:gate, view: collection(:rows)])
+      ]
+    end
+  end
+
+  test "recursive identity changes during a row edit still rebind every input of a join" do
+    app = start_supervised!({RowJoin, name: nil})
+    old = :sys.get_state(app)
+    row = old.targets[{:rows, :one}].pid
+    Controller.dispatch(row, :set, 1)
+    :sys.get_state(row)
+    current = :sys.get_state(app)
+    refute current.targets.gate.pid == old.targets.gate.pid
+    assert current.targets.join.pid == old.targets.join.pid
+    assert current.targets.join.bindings.gate.pid == current.targets.gate.pid
+    Controller.dispatch(current.targets.gate.pid, :set, 7)
+    :sys.get_state(current.targets.gate.pid)
+    join = :sys.get_state(current.targets.join.pid)
+    assert join.dependencies.gate.value == 7
+    assert join.dependencies.view.items.one.value == 1
+    assert join.dependency_versions.view == current.sources.rows.version
+    assert join.collection_repairs == %{}
+  end
+
   test "ranked callbacks still run and a replacement rebinds its fixed dependent" do
     app = start_supervised!({Mixed, name: nil, params: self()})
     before = :sys.get_state(app)

@@ -54,8 +54,13 @@ its snapshot but does not revisit those edges. Only lists that differ are stored
 On that first hop, dynamic params and collect still run. Retained targets
 keep their direct bindings and any pending retries without a binding scan.
 Callback changes still reach retained children; new targets attach normally.
-A collection child revision always uses the full source list. So do starts,
-stops, crashes and replacements, even those caused by a pruned traversal.
+A collection child revision still visits every dependent of its source. On
+that first hop, retained targets synchronize only that collection's keys, in
+declaration order. The app groups bindings by consumer and collection at
+startup for mixed inputs; single-source consumers reuse the original list.
+Children share the selection, not the per-target version fences. This path
+never alters a pending singleton retry. Starts, stops, crashes, replacements
+and recursive identity changes still traverse and synchronize all bindings.
 This changes coordinator work, not the public graph or subscription topology.
 An established direct stream can advance while the coordinator is busy.
 

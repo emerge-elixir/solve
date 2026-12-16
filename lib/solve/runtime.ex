@@ -290,6 +290,7 @@ defmodule Solve.Runtime do
       generation: 0,
       targets: %{},
       revision_dependents: revision_dependents(graph.dependents_map, specs),
+      collection_bindings: collection_bindings(specs),
       collection_inputs: CollectionDelivery.inputs(specs),
       collection_edit: nil,
       target_by_monitor: %{},
@@ -330,7 +331,23 @@ defmodule Solve.Runtime do
   defp fixed_singleton?(%{variant: :singleton, params: params}), do: not is_function(params)
   defp fixed_singleton?(_spec), do: false
 
-  defp reconcile_revision({source, _id}, state), do: reconcile_dependents(source, state)
+  # The graph deduplicates edges, but each alias must still arrive separately
+  # in declaration order. Single-source specs already have the right list.
+  defp collection_bindings(specs) do
+    for {name, %{dependencies: [_, _ | _]} = spec} <- specs,
+        {source, bindings} <- collection_groups(spec.dependency_bindings),
+        into: %{},
+        do: {{name, source}, bindings}
+  end
+
+  defp collection_groups(bindings) do
+    bindings
+    |> Enum.filter(&(&1.kind == :collection))
+    |> Enum.group_by(& &1.source)
+  end
+
+  defp reconcile_revision({source, _id}, state),
+    do: propagate(Map.fetch!(state.dependents_map, source), state, {:collection_revision, source})
 
   defp reconcile_revision(source, state) do
     names =
@@ -366,7 +383,12 @@ defmodule Solve.Runtime do
   defp reconcile_source(name, state, mode \\ :full) do
     spec = Map.fetch!(state.controller_specs_by_name, name)
     {params, context} = reconciliation_inputs(spec, state)
-    inputs = %{dependencies: context && context.dependencies, mode: mode, seed: nil}
+
+    inputs = %{
+      dependencies: context && context.dependencies,
+      mode: binding_mode(mode, spec, state),
+      seed: nil
+    }
 
     case spec.variant do
       :singleton ->
@@ -387,6 +409,19 @@ defmodule Solve.Runtime do
         end
     end
   end
+
+  # Select once for the whole consumer, including all its retained children.
+  defp binding_mode({:collection_revision, source}, %{dependencies: [source]} = spec, state),
+    do: {:snapshots, spec.dependency_bindings, state.sources[source]}
+
+  defp binding_mode({:collection_revision, source}, spec, state) do
+    case Map.fetch(state.collection_bindings, {spec.name, source}) do
+      {:ok, bindings} -> {:snapshots, bindings, state.sources[source]}
+      :error -> :full
+    end
+  end
+
+  defp binding_mode(mode, _spec, _state), do: mode
 
   defp reconciliation_inputs(%{params: params} = spec, state) do
     cond do
@@ -477,18 +512,28 @@ defmodule Solve.Runtime do
             state
           end
 
-        # Only the first hop of a singleton revision is already covered by
-        # direct subscriptions. A replacement below starts a full traversal.
-        case inputs.mode do
-          :singleton_revision -> {:ok, state}
-          :full -> {:ok, sync_bindings(target, state, false, inputs.dependencies)}
-        end
+        {:ok, sync_retained(target, state, inputs)}
 
       true ->
         seed = inputs.seed || startup_seed(spec, state, inputs.dependencies)
         start_target(target, spec, params, callbacks, state, seed)
     end
   end
+
+  # Only the first hop can bypass subscription work. Don't feed a partial
+  # binding list to the retry machinery: it would cancel unrelated attempts.
+  defp sync_retained(_target, state, %{mode: :singleton_revision}), do: state
+
+  defp sync_retained(target, state, %{mode: {:snapshots, bindings, source}} = inputs) do
+    Enum.reduce(
+      bindings,
+      state,
+      &sync_snapshot_binding(target, &1, source, &2, inputs.dependencies)
+    )
+  end
+
+  defp sync_retained(target, state, %{mode: :full, dependencies: dependencies}),
+    do: sync_bindings(target, state, false, dependencies)
 
   defp startup_seed(spec, state, dependencies) do
     versions = dependency_versions(spec, state)
