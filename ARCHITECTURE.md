@@ -61,6 +61,9 @@ startup for mixed inputs; single-source consumers reuse the original list.
 Children share the selection, not the per-target version fences. This path
 never alters a pending singleton retry. Starts, stops, crashes, replacements
 and recursive identity changes still traverse and synchronize all bindings.
+The generation before and after each target reconciliation identifies starts,
+stops and replacements without rereading snapshots. Only that target can
+advance the counter during the call; accepted values change in later turns.
 This changes coordinator work, not the public graph or subscription topology.
 An established direct stream can advance while the coordinator is busy.
 
@@ -248,6 +251,17 @@ counts are not a callback contract. Dynamic params/collect callbacks are not cac
 across updates. Live singleton subscription handshakes still supply their current
 snapshot, even when it is newer than the coordinator's accepted value.
 
+For dynamic params and collect contexts, the app groups filtered inputs at
+startup by exact source and function, including any captured values. A group
+shared by multiple keys or consumers, or used alongside another source, has
+one cache slot per app. Only the latest projection and its collection version
+are kept. The first read after a new revision rebuilds it from the accepted
+snapshot. This includes route-only revisions, removal and restart. Unrelated
+updates reuse the projection but still build complete contexts and run every
+scheduled callback. Each alias retains its own delivery and version fence.
+A single use with no other input is not cached, nor are literal inactive
+inputs. Cache storage scales with retained projections, not child or edit count.
+
 For one existing row's value change the app can send a private edit to a
 retained local binding. Only the exact source, previous seeded/sent version
 and new collection version qualify, and only during that reconciliation.
@@ -259,8 +273,8 @@ snapshots. An edit does not need an acknowledgement.
 - For a fixed singleton's filtered binding, the app checks the previous and
   new row against that key's predicate. If both pass, send the same edit.
   If neither passes, send `{:collection_excluded, base}` with just the ID.
-  An entry or exit requires a full projection in source order. No projected
-  snapshot or previous row is retained in the app between turns.
+  An entry or exit requires a full projection in source order. Fixed bindings
+  do not need a cached projection or a previous row between turns.
 - Dynamic params and collect already need complete filtered inputs. Their
   filtered bindings reuse those projections as full replacements.
 

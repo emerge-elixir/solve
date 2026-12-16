@@ -3,6 +3,7 @@ defmodule Solve.Runtime do
 
   alias Solve.Collection
   alias Solve.CollectionDelivery
+  alias Solve.CollectionProjection
   alias Solve.Controller
   alias Solve.ControllerSpec
   alias Solve.DependencyGraph
@@ -293,6 +294,8 @@ defmodule Solve.Runtime do
       collection_bindings: collection_bindings(specs),
       collection_inputs: CollectionDelivery.inputs(specs),
       collection_edit: nil,
+      projection_slots: CollectionProjection.slots(specs),
+      projections: %{},
       target_by_monitor: %{},
       sources: sources,
       events: events,
@@ -382,7 +385,7 @@ defmodule Solve.Runtime do
 
   defp reconcile_source(name, state, mode \\ :full) do
     spec = Map.fetch!(state.controller_specs_by_name, name)
-    {params, context} = reconciliation_inputs(spec, state)
+    {params, context, state} = reconciliation_inputs(spec, state)
 
     inputs = %{
       dependencies: context && context.dependencies,
@@ -392,10 +395,10 @@ defmodule Solve.Runtime do
 
     case spec.variant do
       :singleton ->
-        previous = snapshot(name, state)
-
+        # Only this target can advance the generation in reconcile_target.
+        # Its retained PID cannot publish a new snapshot until a later turn.
         case reconcile_target(name, spec, params, spec.callbacks, state, inputs) do
-          {:ok, state} -> {:ok, previous !== snapshot(name, state), state}
+          {:ok, next} -> {:ok, next.generation != state.generation, next}
           stop -> stop
         end
 
@@ -424,23 +427,43 @@ defmodule Solve.Runtime do
   defp binding_mode(mode, _spec, _state), do: mode
 
   defp reconciliation_inputs(%{params: params} = spec, state) do
-    cond do
-      is_function(params, 1) ->
-        context = dependency_context(spec, state)
-        {params.(context), context}
-
-      params in [nil, false] or spec.variant == :singleton ->
-        # Literal singletons need all values only at startup. A retained one
-        # projects individual snapshots after checking their binding versions.
-        {params, nil}
-
-      true ->
-        {params, dependency_context(spec, state)}
+    if params in [nil, false] or fixed_singleton?(spec) do
+      # Literal singletons need all values only at startup. A retained one
+      # projects individual snapshots after checking their binding versions.
+      {params, nil, state}
+    else
+      {values, state} = lifecycle_dependencies(spec, state)
+      context = %{dependencies: values, app_params: state.app_params}
+      params = if is_function(params, 1), do: params.(context), else: params
+      {params, context, state}
     end
   end
 
-  defp dependency_context(spec, state),
-    do: %{dependencies: dependency_values(spec, state), app_params: state.app_params}
+  defp lifecycle_dependencies(%{name: name} = spec, state) do
+    case state.projection_slots do
+      %{^name => slots} -> projected_dependencies(spec, slots, state)
+      _ -> {dependency_values(spec, state), state}
+    end
+  end
+
+  defp projected_dependencies(spec, slots, state) do
+    {values, cache} =
+      Enum.reduce(spec.dependency_bindings, {%{}, state.projections}, fn binding,
+                                                                         {values, cache} ->
+        key = binding.key
+        source = snapshot(binding.source, state)
+
+        {value, cache} =
+          case slots do
+            %{^key => slot} -> CollectionProjection.fetch(cache, slot, source, binding.filter)
+            _ -> {binding_value(binding, source), cache}
+          end
+
+        {Map.put(values, key, value), cache}
+      end)
+
+    {values, %{state | projections: cache}}
+  end
 
   defp finish_collection(name, entries, changes, state) do
     old = state.sources[name]
@@ -885,23 +908,10 @@ defmodule Solve.Runtime do
     Map.new(spec.dependency_bindings, &{&1.key, snapshot(&1.source, state).version})
   end
 
-  defp binding_value(%{kind: :collection, filter: filter}, source) when is_function(filter, 2) do
-    collection = source.exposed_state
-    filter_rows(collection.ids, collection.items, filter, [], %{})
-  end
+  defp binding_value(%{kind: :collection, filter: filter}, source) when is_function(filter, 2),
+    do: CollectionProjection.project(source.exposed_state, filter)
 
   defp binding_value(_binding, source), do: source.exposed_state
-
-  defp filter_rows([], _rows, _filter, ids, items),
-    do: %Collection{ids: Enum.reverse(ids), items: items}
-
-  defp filter_rows([id | rest], rows, filter, ids, items) do
-    value = Map.fetch!(rows, id)
-
-    if filter.(id, value),
-      do: filter_rows(rest, rows, filter, [id | ids], Map.put(items, id, value)),
-      else: filter_rows(rest, rows, filter, ids, items)
-  end
 
   defp unsubscribe_binding(%{pid: pid, ref: ref}, state) when is_pid(pid) do
     {_, state} =

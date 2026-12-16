@@ -130,6 +130,88 @@ defmodule Solve.OptimizationTest do
     end
   end
 
+  defmodule Projected do
+    use Solve
+    @impl true
+    def controllers do
+      visible = &__MODULE__.visible/2
+
+      [
+        controller!(name: :catalog, module: Item),
+        controller!(name: :tick, module: Item),
+        controller!(
+          name: :rows,
+          module: Item,
+          variant: :collection,
+          dependencies: [:catalog],
+          collect: fn
+            %{dependencies: %{catalog: %{value: 0}}} ->
+              [{1, true}, {1.0, true}, {nil, true}, {false, true}]
+
+            ctx ->
+              ctx.dependencies.catalog.value
+          end
+        ),
+        controller!(
+          name: :other,
+          module: Item,
+          variant: :collection,
+          collect: fn _ -> [a: true, b: true, c: true, d: true] end
+        ),
+        controller!(
+          name: :first,
+          module: Item,
+          params: &__MODULE__.params/1,
+          dependencies: [
+            :tick,
+            view: collection(:rows, visible),
+            copy: collection(:rows, visible),
+            other: collection(:other, visible),
+            integer: collection(:rows, exact(1)),
+            float: collection(:rows, exact(1.0))
+          ]
+        ),
+        controller!(
+          name: :second,
+          module: Item,
+          params: &__MODULE__.params/1,
+          dependencies: [
+            :tick,
+            view: collection(:rows, visible),
+            integer: collection(:rows, exact(1))
+          ]
+        ),
+        controller!(
+          name: :copies,
+          module: Item,
+          variant: :collection,
+          dependencies: [:tick, view: collection(:rows, visible)],
+          collect: &__MODULE__.copies/1
+        ),
+        controller!(
+          name: :once,
+          module: Item,
+          params: fn _ -> true end,
+          dependencies: [only: collection(:rows, fn _, _ -> true end)]
+        )
+      ]
+    end
+
+    def visible(_, row), do: row.value >= 0
+    defp exact(wanted), do: fn id, _ -> __MODULE__.same?(wanted, id) end
+    def same?(wanted, id), do: wanted === id
+
+    def params(%{dependencies: deps, app_params: owner}) do
+      send(owner, {:params, deps})
+      deps.tick.value != 2
+    end
+
+    def copies(%{dependencies: deps, app_params: owner}) do
+      send(owner, {:collect, deps})
+      [a: true, b: true]
+    end
+  end
+
   defmodule Recollect do
     use Solve
     @impl true
@@ -542,8 +624,12 @@ defmodule Solve.OptimizationTest do
       app = start_supervised!({module, name: nil})
       pid = Solve.controller_pid(app, source)
 
-      assert {_, [^expected]} =
-               counts([{Solve.Runtime, :reconcile_source, 3}], fn ->
+      # Each visited spec needs the root once for its context, not snapshots
+      # of the retained dependent before and after reconciliation.
+      patterns = [{Solve.Runtime, :reconcile_source, 3}, {Solve.Runtime, :snapshot, 2}]
+
+      assert {_, [^expected, ^expected]} =
+               counts(patterns, fn ->
                  Controller.dispatch(pid, :set, 7)
                  :sys.get_state(pid)
                  :sys.get_state(app)
@@ -663,6 +749,110 @@ defmodule Solve.OptimizationTest do
     assert current.binding_retry === retry
     assert :sys.get_state(source).state.attempts == 4
     assert :sys.get_state(current.pid).dependencies.view.items.one.value == 7
+  end
+
+  test "lifecycle consumers share exact projections but not callbacks across sources and versions" do
+    patterns = [
+      {Projected, :visible, 2},
+      {Projected, :same?, 2},
+      {Projected, :params, 1},
+      {Projected, :copies, 1}
+    ]
+
+    {app, work} =
+      counts(patterns, fn -> start_supervised!({Projected, name: nil, params: self()}) end)
+
+    assert work == [8, 8, 2, 1]
+    initial = :sys.get_state(app)
+    assert_contexts(initial, 0)
+
+    change = fn target, value ->
+      pid = Solve.controller_pid(app, target)
+
+      counts(patterns, fn ->
+        Controller.dispatch(pid, :set, value)
+        :sys.get_state(pid)
+        :sys.get_state(app)
+      end)
+    end
+
+    assert {tick, [0, 0, 2, 1]} = change.(:tick, 1)
+    assert_contexts(tick, 1)
+    assert {edited, [4, 8, 2, 1]} = change.({:rows, 1.0}, -1)
+    assert_contexts(edited, 1)
+    first = :sys.get_state(edited.targets.first.pid)
+    assert first.dependencies.view.ids === [1, nil, false]
+    assert first.dependencies.view === first.dependencies.copy
+    assert first.dependencies.float.items[1.0].value == -1
+    assert first.dependency_versions.view == edited.sources.rows.version
+    assert first.dependency_versions.copy == edited.sources.rows.version
+    assert first.dependency_versions.other == initial.sources.other.version
+
+    assert {off, [0, 0, 2, 1]} = change.(:tick, 2)
+    assert_contexts(off, 2)
+    refute Map.has_key?(off.targets, :first)
+    assert {other, [4, 0, 1, 0]} = change.({:other, :a}, -1)
+    assert other.sources.other.version == edited.sources.rows.version
+    assert_receive {:params, %{other: %{ids: [:b, :c, :d]}}}
+    assert {restarted, [0, 0, 2, 1]} = change.(:tick, 3)
+    assert_contexts(restarted, 3)
+    refute restarted.targets.first.pid == initial.targets.first.pid
+    assert :sys.get_state(restarted.targets.first.pid).dependencies.other.ids == [:b, :c, :d]
+
+    layout = [{false, true}, {1.0, true}, {nil, true}, {1, true}]
+    assert {reordered, [4, 8, 2, 1]} = change.(:catalog, layout)
+    assert_contexts(reordered, 3)
+    assert {replaced, [4, 8, 2, 1]} = change.(:catalog, List.replace_at(layout, 3, {1, :new}))
+    assert_contexts(replaced, 3)
+    refute replaced.sources.rows.routes[1] == reordered.sources.rows.routes[1]
+    assert map_size(replaced.projections) == 4
+  end
+
+  @tag :capture_log
+  test "filtered lifecycle contexts see both child removal and restart" do
+    app = start_supervised!({Projected, name: nil, params: self()})
+    initial = :sys.get_state(app)
+    assert_contexts(initial, 0)
+    Process.exit(initial.sources.rows.routes[false], :kill)
+    assert_receive {:collect, %{view: %{ids: [1, 1.0, nil]}}}, 1_000
+    assert_receive {:collect, %{view: %{ids: [1, 1.0, nil, false]}}}, 1_000
+    current = :sys.get_state(app)
+    refute current.sources.rows.routes[false] == initial.sources.rows.routes[false]
+    first = :sys.get_state(current.targets.first.pid)
+    assert first.dependencies.view === current.sources.rows.exposed_state
+    assert first.dependency_versions.view == current.sources.rows.version
+    assert map_size(current.projections) == 4
+  end
+
+  defp assert_contexts(state, tick) do
+    visible =
+      Collection.new(
+        Enum.filter(state.sources.rows.exposed_state, fn {_, row} -> row.value >= 0 end)
+      )
+
+    other =
+      Collection.new(
+        Enum.filter(state.sources.other.exposed_state, fn {_, row} -> row.value >= 0 end)
+      )
+
+    assert_receive {:params,
+                    %{
+                      view: ^visible,
+                      copy: ^visible,
+                      other: ^other,
+                      tick: %{value: ^tick},
+                      integer: %{ids: [1]},
+                      float: %{ids: [1.0]}
+                    }}
+
+    assert_receive {:params, %{view: ^visible, tick: %{value: ^tick}, integer: %{ids: [1]}}}
+    assert_receive {:collect, %{view: ^visible, tick: %{value: ^tick}}}
+
+    for id <- [:a, :b] do
+      child = :sys.get_state(state.targets[{:copies, id}].pid)
+      assert child.dependencies.view === visible
+      assert child.dependency_versions.view == state.sources.rows.version
+    end
   end
 
   test "retained literal singletons project only snapshot bindings due for delivery" do
