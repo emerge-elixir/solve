@@ -969,7 +969,7 @@ defmodule Solve.Controller do
     server_state = apply_dependency_update(update, server_state)
     server_state = put_in(server_state.dependency_versions[update.key], update.version)
 
-    if previous !== Map.fetch(server_state.dependencies, update.key) do
+    if binding_changed?(previous, update, server_state.dependencies) do
       state =
         run_deps_changed(
           server_state.module,
@@ -984,6 +984,18 @@ defmodule Solve.Controller do
       server_state
     end
   end
+
+  # A put cannot reorder existing IDs or touch any other row. Avoid comparing
+  # the whole collection when deciding whether to run a stateful hook.
+  defp binding_changed?(
+         {:ok, %Collection{items: items}},
+         %{op: :collection_put, id: id, value: value},
+         _
+       ),
+       do: Map.fetch(items, id) !== {:ok, value}
+
+  defp binding_changed?(previous, update, dependencies),
+    do: previous !== Map.fetch(dependencies, update.key)
 
   defp run_deps_changed(module, state, dependencies, params, solve_app) do
     with_solve_app(solve_app, fn -> module.deps_changed(state, dependencies, params) end)

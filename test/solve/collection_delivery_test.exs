@@ -293,6 +293,111 @@ defmodule Solve.CollectionDeliveryTest do
     assert length(current.state.history) == 1
   end
 
+  test "concurrent row streams retain every published revision for a gated consumer" do
+    {app, sink} = start_graph()
+    initial = Solve.subscribe_snapshot(app, :rows)
+    {0, base} = initial.version
+    views = Solve.controller_pid(app, :views)
+    :sys.suspend(sink)
+
+    snapshots =
+      try do
+        for id <- [1, 1.0] do
+          pid = Solve.controller_pid(app, {:rows, id})
+
+          Task.async(fn ->
+            for n <- 1..16, do: Controller.dispatch(pid, :set, n)
+            :sys.get_state(pid)
+          end)
+        end
+        |> Task.await_many()
+
+        state = :sys.get_state(app)
+        assert state.collection_edit == nil
+        assert :sys.get_state(views).dependencies.first === state.sources.rows.exposed_state
+        assert {:message_queue_len, 32} = Process.info(sink, :message_queue_len)
+
+        for offset <- 1..32 do
+          assert_receive %Message{
+            payload: %{controller_name: :rows, version: version, exposed_state: rows}
+          }
+
+          assert version == {0, base + offset}
+          %{all: rows}
+        end
+      after
+        :sys.resume(sink)
+      end
+
+    current = :sys.get_state(sink)
+    assert current.state.history === Enum.reverse(snapshots, [%{all: initial.exposed_state}])
+    assert current.collection_repairs == %{}
+
+    for id <- [1, 1.0] do
+      assert current.dependencies.all.items[id].value == 16
+    end
+  end
+
+  test "each retained unfiltered key gets one compact edit; filters and reorders stay whole" do
+    {app, sink} = start_graph()
+    views = Solve.controller_pid(app, :views)
+    stable = Solve.controller_pid(app, {:copies, :stable})
+    pids = [sink, views, stable]
+    {0, r} = :sys.get_state(sink).dependency_versions.all
+    Enum.each(pids, &:sys.suspend/1)
+
+    try do
+      first = change(app, {:rows, 1}, 3)
+      fresh = :sys.get_state(Solve.controller_pid(app, {:copies, :fresh}))
+      assert fresh.dependencies.all === first.exposed_state
+      assert length(fresh.state.history) == 1
+      second = change(app, :layout, Enum.reverse(@entries))
+      expected = edit(app, r, 1, 3)
+      full = DependencyUpdate.replace(app, :all, second.exposed_state, second.version)
+
+      for pid <- [sink, stable] do
+        assert {:messages, [^expected, ^full]} = Process.info(pid, :messages)
+      end
+
+      assert {:messages, [left, filtered, right, reorder1, reorder2, reorder3]} =
+               Process.info(views, :messages)
+
+      assert left === %{expected | key: :first}
+      assert right === %{expected | key: :second}
+
+      assert %DependencyUpdate{
+               op: :replace,
+               key: :positive,
+               value: %Collection{ids: [1, nil, false]}
+             } = filtered
+
+      assert reorder1 === %{full | key: :first}
+      assert reorder3 === %{full | key: :second}
+
+      assert %DependencyUpdate{
+               op: :replace,
+               key: :positive,
+               value: %Collection{ids: [false, nil, 1]}
+             } = reorder2
+    after
+      Enum.each(pids, &:sys.resume/1)
+    end
+  end
+
+  test "a sender with an uncertain base sends a full replacement only to that binding" do
+    {app, sink} = start_graph()
+    :sys.replace_state(app, fn s -> put_in(s.targets.sink.bindings.all.version, {0, 0}) end)
+    :sys.suspend(sink)
+
+    try do
+      next = change(app, {:rows, 1}, 9)
+      expected = DependencyUpdate.replace(app, :all, next.exposed_state, next.version)
+      assert {:messages, [^expected]} = Process.info(sink, :messages)
+    after
+      :sys.resume(sink)
+    end
+  end
+
   test "raw and Lookup observers retain all rows, order and refreshed routes" do
     {app, _} = start_graph()
     raw = Solve.subscribe(app, :rows)

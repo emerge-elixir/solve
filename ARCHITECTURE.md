@@ -223,8 +223,9 @@ its order and routes. After validating all collected entries, the app still reco
 callbacks and bindings for every running child. If no child started or stopped and the
 running IDs remain in the same order, it reuses the accepted snapshot. Otherwise it
 builds IDs, items and routes together. A crash removes the old item and route before
-restart. Filtered and unfiltered dependency values are derived exclusively from the
-accepted source snapshot and sent as versioned `:replace` dependency messages.
+restart. All dependency values are derived from the accepted source snapshot.
+New targets start with full values and versions. Filters, membership, reorder,
+route changes and uncertain sender bases use full versioned `:replace` messages.
 
 Reconciliation avoids dependency projection for literal inactive params, and normalizes
 the built-in default params function once at runtime setup. A running singleton with
@@ -236,13 +237,31 @@ are not a callback contract. Arbitrary dynamic params/collect callbacks are not 
 across updates. Live singleton subscription handshakes still supply their current
 snapshot, even when it is newer than the coordinator's accepted value.
 
-The dependent installs the whole collection before running `expose/3`. It never sees membership,
-items, and order from different revisions. There are no runtime direct child-to-dependent
-collection subscriptions or separate runtime reorder patches.
+For one existing row's value change the app can instead send a private
+`{:collection_edit, base}` dependency operation to a retained local unfiltered
+binding. Only the exact source, previous seeded/sent version and new collection
+version qualify, and only during that reconciliation. Each alias gets its own
+message. The edit carries the exact ID and one complete exposed row, not order,
+routes or the other items. Raw subscriptions and Lookup still get full snapshots.
 
-This intentionally favors one writer and valid intermediate state over the previous multi-writer
-patch mechanism. Full snapshot copying costs grow with collection size and fan-out. Any future
-incremental optimization must retain one authoritative writer and apply its batch atomically.
+The controller requires the right app and key, an existing ID and consecutive
+collection versions `{0, r}` and `{0, r + 1}`. With the base installed, it
+replaces that row without changing order. The hook sees the entire updated
+collection before exposure, not a patch. An edit does not need an acknowledgement.
+
+On a newer edit with a missing base or row, keep the last coherent value and
+request one asynchronous repair per affected key. Ignore further edits to that
+key until a matching snapshot or a newer full replacement arrives. The app
+checks the dependent PID, generation and declared binding and sends its current
+snapshot with the request token. The same app sends both edits and replies,
+so edits preceding the reply are covered by it. An equal reply clears the
+request without re-exposure. Recovery restores a value, not lost event history.
+No child writes directly to a dependent's collection. Other keys and events
+continue independently during repair.
+
+Run `mix run bench/graph.exs` for fixed and dynamic singleton fan-out and
+concurrent direct versus app-routed producers. The runtime benchmark also
+samples private versus raw message sizes separately from the timed scenarios.
 
 Run `mix run bench/runtime.exs` for edits, filtered and unrelated updates, reorders and churn.
 Each scenario has a fresh Lookup owner. Publication and convergence both measure from dispatch

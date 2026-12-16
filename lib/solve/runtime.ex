@@ -279,6 +279,7 @@ defmodule Solve.Runtime do
       targets: %{},
       revision_dependents: revision_dependents(graph.dependents_map, specs),
       collection_inputs: CollectionDelivery.inputs(specs),
+      collection_edit: nil,
       target_by_monitor: %{},
       sources: sources,
       events: events,
@@ -724,12 +725,36 @@ defmodule Solve.Runtime do
 
     if old == nil or Map.get(old, :version) != source.version do
       state = unsubscribe_binding(old, state)
-      send(record.pid, dependency_message(binding, source, dependencies))
+      edit = if node(record.pid) == node(), do: state.collection_edit
+      message = snapshot_message(binding, source, old, edit, dependencies)
+      send(record.pid, message)
       put_in(state.targets[target].bindings[binding.key], %{pid: nil, version: source.version})
     else
       state
     end
   end
+
+  # A single reconciliation can also publish other sources and start children.
+  # Match this exact publication and this binding's last seed/send, not just ID.
+  defp snapshot_message(
+         %{kind: :collection, filter: nil, source: name, key: key},
+         %{version: version, exposed_state: collection},
+         %{version: base},
+         {name, id, base, version},
+         _dependencies
+       ) do
+    %DependencyUpdate{
+      app: self(),
+      key: key,
+      op: {:collection_edit, base},
+      id: id,
+      value: Map.fetch!(collection.items, id),
+      version: version
+    }
+  end
+
+  defp snapshot_message(binding, source, _old, _edit, dependencies),
+    do: dependency_message(binding, source, dependencies)
 
   defp remove_pending_binding(%{sources: sources} = retry, _key) when map_size(sources) == 1 do
     cancel_binding_retry(retry)
@@ -875,7 +900,10 @@ defmodule Solve.Runtime do
     if Map.fetch!(old.exposed_state.items, id) === value do
       state
     else
-      publish_collection(old, Collection.put(old.exposed_state, id, value), old.routes, state)
+      next =
+        publish_collection(old, Collection.put(old.exposed_state, id, value), old.routes, state)
+
+      %{next | collection_edit: {source, id, old.version, next.sources[source].version}}
     end
   end
 
@@ -1203,6 +1231,9 @@ defmodule Solve.Runtime do
     :exit, _ -> :ok
   end
 
-  defp noreply({:ok, state}), do: {:noreply, reset_attachment_budget(state)}
-  defp noreply({:stop, reason, state}), do: {:stop, reason, state}
+  defp noreply({:ok, state}), do: {:noreply, state |> clear_edit() |> reset_attachment_budget()}
+  defp noreply({:stop, reason, state}), do: {:stop, reason, clear_edit(state)}
+
+  defp clear_edit(%{collection_edit: nil} = state), do: state
+  defp clear_edit(state), do: %{state | collection_edit: nil}
 end
