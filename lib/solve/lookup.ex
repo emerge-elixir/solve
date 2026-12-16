@@ -153,12 +153,19 @@ defmodule Solve.Lookup do
     end
   end
 
-  @spec solve(target()) :: map() | nil
+  @spec solve(target()) :: map() | nil | {:error, :reentrant_subscribe}
   def solve(target), do: solve(nil, target)
 
-  @spec solve(GenServer.server() | nil, target()) :: map() | nil
+  @doc """
+  Reads a controller's exposed value. A controller looking up its own target
+  receives `{:error, :reentrant_subscribe}` without acquiring an interest.
+  """
+  @spec solve(GenServer.server() | nil, target()) :: map() | nil | {:error, :reentrant_subscribe}
   def solve(app, target) do
     case read_ref(app, target, :item) do
+      {:error, :reentrant_subscribe} = error ->
+        error
+
       nil ->
         nil
 
@@ -183,6 +190,9 @@ defmodule Solve.Lookup do
       %Ref{} ->
         raise ArgumentError,
               "Solve.Lookup.collection/2 requires a collection source, got singleton #{inspect(source)}"
+
+      {:error, :reentrant_subscribe} ->
+        raise ArgumentError, "Solve.Lookup.collection/2 cannot subscribe to its own controller"
 
       nil ->
         raise ArgumentError,
@@ -564,17 +574,19 @@ defmodule Solve.Lookup do
     deadline = Transport.deadline(config.timeout)
     pid = acquire_pid(app, target, kind, config, deadline)
 
-    if lookup_ref(pid, target) != nil and not Recovery.visible?(pid, target),
+    cached = lookup_ref(pid, target)
+
+    if cached != nil and not Recovery.visible?(pid, target),
       do: pending_read(app, pid, target, kind)
 
     try do
-      case lookup_ref(pid, target) || restore_ref(pid, target, deadline) do
-        nil ->
-          nil
-
-        ref ->
+      case cached || restore_ref(pid, target, deadline) do
+        %Ref{} = ref ->
           record_binding(app, ref, config)
           ref
+
+        other ->
+          other
       end
     catch
       :exit, reason ->
@@ -603,9 +615,12 @@ defmodule Solve.Lookup do
     deadline = Transport.deadline(binding.config.timeout)
 
     Enum.each(binding.targets, fn {target, kind} ->
-      ref = lookup_ref(pid, target) || restore_ref(pid, target, deadline)
-      if ref == nil, do: throw({:unknown_target, target})
-      if ref.kind != kind, do: throw({:changed_kind, target})
+      case lookup_ref(pid, target) || restore_ref(pid, target, deadline) do
+        %Ref{kind: ^kind} -> :ok
+        %Ref{} -> throw({:changed_kind, target})
+        nil -> throw({:unknown_target, target})
+        {:error, reason} -> throw(reason)
+      end
     end)
 
     if not is_pid(app) do
@@ -635,6 +650,7 @@ defmodule Solve.Lookup do
 
   defp restore_ref(pid, target, deadline) do
     case Solve.subscribe_snapshot(pid, target, self(), Transport.remaining!(deadline)) do
+      {:error, :reentrant_subscribe} = error -> error
       nil -> nil
       update -> put_ref(update)
     end

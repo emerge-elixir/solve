@@ -428,6 +428,39 @@ defmodule Solve.UnsubscribeTest do
     end)
   end
 
+  test "self-subscription is rejected before registration for singleton and item targets" do
+    app = app()
+    set(app, :catalog, [{1, :row}])
+    owner = self()
+
+    for target <- [:source, {:items, 1}] do
+      pid = Solve.controller_pid(app, target)
+      before = :sys.get_state(app)
+      controller = :sys.get_state(pid)
+
+      assert {:error, :reentrant_subscribe} = Solve.subscribe(app, target, pid)
+      assert {:error, :reentrant_subscribe} = Solve.subscribe_snapshot(app, target, pid)
+      assert {:error, :reentrant_subscribe} = Controller.subscribe(pid, pid)
+      assert {:error, :reentrant_subscribe} = Controller.subscribe_snapshot(pid, pid)
+
+      assert {:error, :reentrant_subscribe} =
+               Controller.subscribe_with(pid, pid, &Function.identity/1)
+
+      assert {:error, :reentrant_subscribe} = Controller.subscribe_dependency(pid, pid, :input)
+
+      assert {:error, :reentrant_subscribe} =
+               Controller.subscribe_dependency(pid, {pid, make_ref()}, :input)
+
+      Controller.dispatch(pid, :run, fn ->
+        send(owner, {Solve.subscribe(app, target), Controller.subscribe(self())})
+      end)
+
+      assert_receive {{:error, :reentrant_subscribe}, {:error, :reentrant_subscribe}}
+      assert :sys.get_state(app) == before
+      assert :sys.get_state(pid) == controller
+    end
+  end
+
   test "reentrant calls reject before mutation but explicit app interest can be removed" do
     app = app()
     source = Solve.controller_pid(app, :source)

@@ -234,6 +234,21 @@ defmodule Solve.Controller do
       def init(opts), do: Solve.Controller.__init__(__MODULE__, opts)
 
       @impl GenServer
+      def handle_call({op, subscriber}, _from, server_state)
+          when op in [:subscribe, :subscribe_snapshot] and subscriber == self() do
+        {:reply, {:error, :reentrant_subscribe}, server_state}
+      end
+
+      def handle_call({op, subscriber, _}, _from, server_state)
+          when op in [:subscribe_with, :subscribe_dependency] and subscriber == self() do
+        {:reply, {:error, :reentrant_subscribe}, server_state}
+      end
+
+      def handle_call({:subscribe_dependency, {subscriber, _ref}, _}, _from, server_state)
+          when subscriber == self() do
+        {:reply, {:error, :reentrant_subscribe}, server_state}
+      end
+
       def handle_call({:subscribe, subscriber}, _from, server_state) do
         Solve.Controller.__handle_subscribe__(subscriber, server_state)
       end
@@ -463,12 +478,13 @@ defmodule Solve.Controller do
 
   @doc """
   Subscribes a process to controller updates and returns the current exposed state.
+  Returns `{:error, :reentrant_subscribe}` if the controller is the caller or subscriber.
   """
-  @spec subscribe(GenServer.server(), pid()) :: any()
+  @spec subscribe(GenServer.server(), pid()) :: map() | {:error, :reentrant_subscribe}
   def subscribe(controller, subscriber \\ self())
 
   def subscribe(controller, subscriber) when is_pid(subscriber) do
-    GenServer.call(controller, {:subscribe, subscriber})
+    subscription_call(controller, {:subscribe, subscriber})
   end
 
   def subscribe(_controller, subscriber) do
@@ -477,28 +493,35 @@ defmodule Solve.Controller do
 
   @doc false
   def subscribe_snapshot(controller, subscriber, timeout \\ 1_000) do
-    GenServer.call(controller, {:subscribe_snapshot, subscriber}, timeout)
+    subscription_call(controller, {:subscribe_snapshot, subscriber}, timeout)
   end
 
   @doc false
   # Runtime retries supply a stable ref. A bare PID requests a new stream.
   @spec subscribe_dependency(GenServer.server(), pid() | {pid(), reference()}, atom(), timeout()) ::
-          {:ok, Update.t(), reference()} | :failed
+          {:ok, Update.t(), reference()} | :failed | {:error, :reentrant_subscribe}
   def subscribe_dependency(controller, subscriber, key, timeout \\ 1_000) do
-    GenServer.call(controller, {:subscribe_dependency, subscriber, key}, timeout)
+    subscription_call(controller, {:subscribe_dependency, subscriber, key}, timeout)
   end
 
   @doc false
   @spec subscribe_with(GenServer.server(), pid(), dependency_encoder()) ::
-          {:ok, map(), reference()}
+          {:ok, map(), reference()} | {:error, :reentrant_subscribe}
   def subscribe_with(controller, subscriber, encoder)
       when is_pid(subscriber) and is_function(encoder, 1) do
-    GenServer.call(controller, {:subscribe_with, subscriber, encoder})
+    subscription_call(controller, {:subscribe_with, subscriber, encoder})
   end
 
   def subscribe_with(_controller, subscriber, _encoder) do
     raise ArgumentError,
           "subscribe_with/3 expects a pid subscriber and unary encoder, got: #{inspect(subscriber)}"
+  end
+
+  # A direct call to self (including by registered name) never reaches handle_call.
+  defp subscription_call(controller, request, timeout \\ 5_000) do
+    GenServer.call(controller, request, timeout)
+  catch
+    :exit, {:calling_self, {GenServer, :call, _}} -> {:error, :reentrant_subscribe}
   end
 
   @doc false

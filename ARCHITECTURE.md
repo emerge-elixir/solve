@@ -231,6 +231,12 @@ up to three deferred attachment retries. Retries are tied to the target generati
 and a unique attachment-chain token, so canceled retries cannot affect a later subscription.
 No duplicate instance is started merely because an observer could not attach promptly.
 
+A running controller cannot subscribe to itself. `Solve.subscribe`, snapshot acquisition
+and direct controller subscriptions return `{:error, :reentrant_subscribe}` if the target
+controller is the caller or the requested subscriber. This is rejected before registration,
+not treated as a timeout. `Solve.Lookup.solve` returns the same error without installing a
+ref, retry or recovery interest. Controller callbacks should use their state argument instead.
+
 Subscriber monitors remove registrations after subscriber death. Waiting registrations for absent
 collection IDs remain intentionally, so those subscribers receive a future start notification.
 Raw subscribers implementing their own cache should compare versions across lifecycle messages;

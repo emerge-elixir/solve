@@ -50,15 +50,20 @@ defmodule Solve.Runtime do
 
   def terminate(_reason, state), do: stop_supervisor(state.supervisor)
 
-  def handle_call({operation, target, subscriber}, _from, state)
+  def handle_call({operation, target, subscriber}, {caller, _tag}, state)
       when operation in [:subscribe, :snapshot] and is_pid(subscriber) do
-    if valid_target?(target, state) do
-      state = register_subscriber(target, subscriber, state)
-      {snapshot, state} = subscribe_target(target, subscriber, state)
-      reply = if operation == :snapshot, do: snapshot, else: snapshot.exposed_state
-      {:reply, reply, state}
-    else
-      {:reply, nil, state}
+    cond do
+      not valid_target?(target, state) ->
+        {:reply, nil, state}
+
+      target_pid(target, state) in [caller, subscriber] ->
+        {:reply, {:error, :reentrant_subscribe}, state}
+
+      true ->
+        state = register_subscriber(target, subscriber, state)
+        {snapshot, state} = subscribe_target(target, subscriber, state, 0)
+        reply = if operation == :snapshot, do: snapshot, else: snapshot.exposed_state
+        {:reply, reply, state}
     end
   end
 
@@ -782,7 +787,7 @@ defmodule Solve.Runtime do
   defp same_generation?({generation, _}, {generation, _}), do: true
   defp same_generation?(_, _), do: false
 
-  defp subscribe_target(target, subscriber, state, attempt \\ 0) do
+  defp subscribe_target(target, subscriber, state, attempt) do
     current = snapshot(target, state)
 
     if current.pid do

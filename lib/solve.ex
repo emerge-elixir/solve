@@ -81,8 +81,11 @@ defmodule Solve do
 
   If a live controller's subscription handshake times out, returns its last accepted
   cached snapshot and schedules bounded attachment retries without restarting it.
+  Returns `{:error, :reentrant_subscribe}` without registering interest if the
+  target controller is the caller or the requested subscriber.
   """
-  @spec subscribe(GenServer.server(), controller_target(), pid()) :: term()
+  @spec subscribe(GenServer.server(), controller_target(), pid()) ::
+          map() | nil | {:error, :reentrant_subscribe}
   def subscribe(app, controller_name, subscriber \\ self())
 
   def subscribe(app, controller_name, subscriber) when is_pid(subscriber) do

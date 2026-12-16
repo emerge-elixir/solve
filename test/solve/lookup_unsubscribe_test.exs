@@ -114,6 +114,13 @@ defmodule Solve.LookupUnsubscribeTest do
     use Solve
     @impl true
     def controllers, do: [controller!(name: :source, module: Faulty, params: true)]
+
+    defoverridable handle_call: 3
+    @impl true
+    def handle_call({:unsubscribe, _, _}, _from, %{app_params: :reject_detach} = state),
+      do: {:reply, {:error, :reentrant_unsubscribe}, state}
+
+    def handle_call(message, from, state), do: super(message, from, state)
   end
 
   setup do
@@ -434,22 +441,38 @@ defmodule Solve.LookupUnsubscribeTest do
     assert run(worker, fn -> Lookup.solve(app, :source).value end) == 8
   end
 
-  test "direct reentrancy preserves the exact cache and its owned monitor" do
+  test "a controller cannot acquire itself through Lookup, even with an existing app ref" do
     app = app()
     source = Solve.controller_pid(app, :source)
     owner = self()
 
     Controller.dispatch(source, :run, fn ->
-      # The app returns its accepted snapshot after the self-subscription handshake times out.
-      assert Lookup.solve(app, :source).value == 1
-      before = cache()
-      result = Lookup.unsubscribe(app, :source)
-      send(owner, {:reentrant, result, before, cache()})
+      first = Lookup.solve(app, :source)
+      send(owner, {:cold, first, cache(), Lookup.status(app)})
+      %{value: 2} = Lookup.solve(app, :other)
+      before = {cache(), Lookup.Recovery.state()}
+      result = Lookup.solve(nil, :source)
+      send(owner, {:warm, result, before, {cache(), Lookup.Recovery.state()}})
     end)
 
-    assert_receive {:reentrant, {:error, :reentrant_unsubscribe}, before, after_reject}, 3_000
+    assert_receive {:cold, {:error, :reentrant_subscribe}, %{apps: apps, aliases: aliases},
+                    :unknown}
+
+    assert apps == %{} and aliases == %{}
+    assert_receive {:warm, {:error, :reentrant_subscribe}, before, after_reject}
     assert before == after_reject
-    assert MapSet.member?(:sys.get_state(app).subscribers.source, source)
+    assert :sys.get_state(app).subscribers == %{other: MapSet.new([source])}
+    assert :sys.get_state(app).pending_attachments == %{}
+    assert Solve.controller_pid(app, :source) == source
+  end
+
+  test "a raw reentrancy rejection preserves the exact cache and its owned monitor" do
+    app = app([params: :reject_detach], FaultyApp)
+    assert Lookup.solve(app, :source).value == 1
+    before = cache()
+    assert {:error, :reentrant_unsubscribe} = Lookup.unsubscribe(app, :source)
+    assert cache() == before
+    assert Lookup.status(app) == {:connected, app}
   end
 
   test "unexpected handshake replies clear local interest and preserve the raw error" do
