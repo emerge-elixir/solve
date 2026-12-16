@@ -109,6 +109,7 @@ defmodule SolveBench do
       IO.inspect({size, Enum.at(Enum.sort(samples), 2)}, label: "bulk build")
     end
 
+    for size <- [1_000, 2_000, 4_000], do: message_sizes(size)
     IO.puts("Runtime: 5 warmups, 31 samples. Pairs are {p50, p95}.")
 
     for size <- [1_000, 2_000, 4_000],
@@ -116,6 +117,38 @@ defmodule SolveBench do
       Task.async(fn -> measure(%{mode: mode, size: size, fanout: fanout}) end)
       |> Task.await(60_000)
       |> IO.inspect(label: "runtime")
+    end
+  end
+
+  # Keep mailbox inspection out of the timed runs. Neither measure is wire traffic.
+  defp message_sizes(size) do
+    {:ok, app} = SolveBench.App.start_link(name: nil, params: %{size: size, fanout: 1})
+    sink = Solve.controller_pid(app, :sum1)
+    row = Solve.controller_pid(app, {:items, 1})
+    Solve.subscribe(app, :items)
+    :sys.suspend(sink)
+
+    try do
+      Controller.dispatch(row, :set, 1)
+      :sys.get_state(row)
+      ^row = Solve.controller_pid(app, {:items, 1})
+      {:messages, [%Solve.DependencyUpdate{} = edit]} = Process.info(sink, :messages)
+      raw = receive_update(app, :items)
+
+      IO.inspect(
+        %{
+          rows: size,
+          op: edit.op,
+          flat_words: :erts_debug.flat_size(edit),
+          external_bytes: :erlang.external_size(edit),
+          raw_external_bytes: :erlang.external_size(raw)
+        },
+        label: "one internal edit vs raw push"
+      )
+    after
+      :sys.resume(sink)
+      Solve.unsubscribe(app, :items)
+      GenServer.stop(app)
     end
   end
 
