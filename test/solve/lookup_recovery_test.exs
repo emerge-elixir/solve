@@ -216,6 +216,64 @@ defmodule Solve.LookupRecoveryTest do
     assert Enum.sort(refs) == [:other, :source]
   end
 
+  test "changing offline targets preserves discovery and restores only current interests" do
+    Application.put_env(:solve, :lookup_recovery, initial_delay: 10_000, jitter: 0)
+    name = :lookup_pending_changes
+    assert catch_exit(Lookup.solve(name, :source))
+    {watcher, _} = Recovery.state().watcher
+    timer = :sys.get_state(watcher).entries[name].timer
+    assert catch_exit(Lookup.solve(name, :other))
+    assert :sys.get_state(watcher).entries[name].timer == timer
+    assert :ok = Lookup.unsubscribe(name, :source)
+    assert :sys.get_state(watcher).entries[name].timer == timer
+
+    app = App.boot(name)
+    on_exit(fn -> stop(app) end)
+    fire_retry(watcher, name)
+    assert_receive {:solve_lookup, :recover, {^watcher, ^name, _, ^app}} = recover, 1_000
+    assert catch_exit(Lookup.solve(name, :off))
+    assert :ok = Lookup.unsubscribe(name, :other)
+    assert %{^app => %{refs: [:off]}} = Lookup.handle_message(recover)
+    assert :sys.get_state(app).subscribers == %{off: MapSet.new([self()])}
+    assert :ok = Lookup.unsubscribe(name, :off)
+    assert Recovery.state().watcher == nil
+  end
+
+  test "a failed probe cannot jump ahead of addresses already waiting to run" do
+    {:ok, watcher} = Watcher.start(self())
+    on_exit(fn -> stop(watcher) end)
+    config = %{Watcher.config!() | initial: 10_000, max: 10_000, timeout: 2_000}
+    addresses = for key <- 1..3, do: {:via, Gate, {self(), key}}
+
+    entries =
+      Map.new(addresses, fn app ->
+        {app, %{token: make_ref(), config: config, delay: config.initial, probe_address: app}}
+      end)
+
+    Watcher.sync(watcher, entries)
+    for app <- addresses, do: fire_retry(watcher, app)
+
+    for expected <- [1, 2, 3, 1, 2, 3] do
+      assert_receive {:probe, key, probe}, 1_000
+      assert key == expected
+      app = Enum.at(addresses, key - 1)
+      send(probe, {:resolve, :undefined})
+      assert_receive {:solve_lookup, :failed, {^watcher, ^app, _, _, _}}, 1_000
+      fire_retry(watcher, app)
+    end
+
+    # Keep probe 1 blocked. Cancel 2 and replace 3's discovery generation.
+    assert_receive {:probe, 1, active}, 1_000
+    [first, _, third] = addresses
+    wanted = Map.take(entries, [first, third])
+    Watcher.sync(watcher, put_in(wanted, [third, :token], make_ref()))
+    assert :queue.is_empty(:sys.get_state(watcher).ready)
+    fire_retry(watcher, third)
+    assert :sys.get_state(watcher).probe.pid == active
+    send(active, {:resolve, :undefined})
+    assert_receive {:probe, 3, _}, 1_000
+  end
+
   test "a killed watcher restarts with new tokens and ignores its stale results" do
     name = :lookup_watcher_crash
     assert catch_exit(Lookup.solve(name, :source))
@@ -468,6 +526,12 @@ defmodule Solve.LookupRecoveryTest do
     assert Lookup.solve(app, :other).value == 3
     Lookup.unsubscribe(name, :source)
     Lookup.unsubscribe(app, :other)
+  end
+
+  defp fire_retry(watcher, app) do
+    entry = :sys.get_state(watcher).entries[app]
+    assert is_integer(Process.cancel_timer(entry.timer))
+    send(watcher, {:retry, app, entry.token, entry.timer_token})
   end
 
   defp view(module, app, targets) do

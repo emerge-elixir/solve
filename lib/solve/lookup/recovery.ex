@@ -32,9 +32,10 @@ defmodule Solve.Lookup.Recovery do
         pending!(app)
 
       %{phase: phase} = b when phase != :connected ->
+        # Discovery is address-scoped. The consumer reads the current target
+        # set when accepting a candidate, not the set at probe launch.
         unless Map.has_key?(b.targets, target) do
-          put(app, %{b | targets: Map.put(b.targets, target, kind), token: make_ref()})
-          sync()
+          put(app, %{b | targets: Map.put(b.targets, target, kind)})
         end
 
         pending!(app)
@@ -113,7 +114,7 @@ defmodule Solve.Lookup.Recovery do
             else: b.phase
 
         next = %{b | targets: targets, inherited: Map.delete(b.inherited, target), phase: phase}
-        put(address, %{next | token: make_ref()})
+        put(address, next)
     end
   end
 

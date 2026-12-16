@@ -326,8 +326,11 @@ config :solve,
 
 Base delays double up to 30 seconds, with downward jitter bounded by 20%. The cap is a maximum
 delay, not an attempt count. Node-up can expedite pending discovery without overlapping work
-or resetting pacing. A watcher has at most one discovery probe in flight. It neither starts
-Erlang distribution nor selects cookies, peers or application authority.
+or resetting pacing. A watcher probes ready addresses in FIFO order, one at a time. Adding or
+removing targets while an address is still wanted doesn't restart its timer or discovery probe.
+The consumer restores only the targets still wanted when it accepts the candidate. Removing the
+last target cancels discovery for that address. The watcher neither starts Erlang distribution
+nor selects cookies, peers or application authority.
 
 The watcher owns no controller subscriptions or data cache. It returns fenced candidate PIDs;
 the consumer sends its own subscribe/unsubscribe requests, preserving sender ordering. Recovery
