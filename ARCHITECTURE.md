@@ -293,7 +293,9 @@ path does not bypass local name rebinding, local death checks or staged recovery
 
 A warm remote name stays pinned while its owned app monitor is valid, even if the registration
 is rebound while the old process lives. A new target (or unsubscribe followed by reacquisition)
-resolves the current registration. Old PID interests remain independently addressable. Explicit
+resolves the current registration. Interests inherited from a rebound name remain addressable
+by the old PID while it lives and across disconnection. Confirmed death drops inherited interests
+but preserves targets explicitly read by PID, even if the read was a cache hit. Explicit
 named dispatch resolves the current name without changing lookup aliases; copied direct event
 tuples and PID dispatch remain instance-bound. A send is not an admission or delivery receipt.
 

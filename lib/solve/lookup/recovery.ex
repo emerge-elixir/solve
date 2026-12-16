@@ -26,6 +26,11 @@ defmodule Solve.Lookup.Recovery do
 
   def request(app, target, kind) do
     case get_binding(app) do
+      # An explicit PID read can be a cache hit, even for an inactive target.
+      %{inherited: inherited} = b when is_map_key(inherited, target) ->
+        put(app, %{b | inherited: Map.delete(inherited, target)})
+        pending!(app)
+
       %{phase: phase} = b when phase != :connected ->
         unless Map.has_key?(b.targets, target) do
           put(app, %{b | targets: Map.put(b.targets, target, kind), token: make_ref()})
@@ -75,7 +80,7 @@ defmodule Solve.Lookup.Recovery do
 
   def invalidate(pid, reason) do
     Enum.each(bindings(), fn {app, b} ->
-      if b.pid == pid, do: put(app, after_down(app, b, reason))
+      if b.pid == pid, do: after_down(app, b, reason)
     end)
 
     sync()
@@ -107,7 +112,8 @@ defmodule Solve.Lookup.Recovery do
             do: :reconnecting,
             else: b.phase
 
-        put(address, %{b | targets: targets, token: make_ref(), phase: phase})
+        next = %{b | targets: targets, inherited: Map.delete(b.inherited, target), phase: phase}
+        put(address, %{next | token: make_ref()})
     end
   end
 
@@ -153,7 +159,11 @@ defmodule Solve.Lookup.Recovery do
         reason = failure_reason(failure)
 
         cond do
-          terminal_failure?(app, failure) ->
+          is_pid(app) and match?({:exit, {:noproc, _}}, failure) ->
+            after_down(app, b, reason)
+            sync()
+
+          match?({:error, _}, failure) ->
             terminal(app, reason)
 
           missing?(reason) and is_pid(b.candidate) ->
@@ -201,11 +211,22 @@ defmodule Solve.Lookup.Recovery do
     end)
   end
 
-  # Live-name rebinding must not discard the old PID's subscription ownership.
+  # A name may move before its old DOWN is handled. Only carry interests
+  # forward for a potentially live instance, without probing remote nodes.
   defp retain_previous(%{pid: old_pid, phase: :connected} = old, pid)
        when is_pid(pid) and old_pid != pid do
-    retained = get_binding(old_pid) || fresh(old_pid, old.config)
-    put(old_pid, %{retained | targets: Map.merge(retained.targets, old.targets)})
+    if node(old_pid) != node() or Process.alive?(old_pid) do
+      retained = get_binding(old_pid) || fresh(old_pid, old.config)
+
+      inherited =
+        Map.reject(old.targets, fn {target, _} -> Map.has_key?(retained.targets, target) end)
+
+      put(old_pid, %{
+        retained
+        | targets: Map.merge(retained.targets, inherited),
+          inherited: Map.merge(retained.inherited, inherited)
+      })
+    end
   end
 
   defp retain_previous(_, _), do: :ok
@@ -218,6 +239,7 @@ defmodule Solve.Lookup.Recovery do
     %{
       pid: pid,
       targets: %{},
+      inherited: %{},
       phase: :connected,
       reason: nil,
       token: make_ref(),
@@ -227,10 +249,18 @@ defmodule Solve.Lookup.Recovery do
     }
   end
 
-  defp after_down(app, b, reason) do
-    next = disconnected(app, b, reason)
-    if is_pid(app) and reason != :noconnection, do: %{next | phase: :unavailable}, else: next
+  defp after_down(app, b, reason) when is_pid(app) and reason != :noconnection do
+    targets = Map.drop(b.targets, Map.keys(b.inherited))
+
+    if map_size(targets) == 0 do
+      delete(app)
+    else
+      next = disconnected(app, b, reason)
+      put(app, %{next | targets: targets, inherited: %{}, phase: :unavailable})
+    end
   end
+
+  defp after_down(app, b, reason), do: put(app, disconnected(app, b, reason))
 
   defp disconnected(app, b, reason) do
     phase = if is_pid(app) and dead?(reason), do: :unavailable, else: :reconnecting
@@ -245,9 +275,6 @@ defmodule Solve.Lookup.Recovery do
   defp missing?({:noproc, _}), do: true
   defp missing?(_), do: false
   defp failure_reason({_kind, reason}), do: reason
-  defp terminal_failure?(_app, {:error, _}), do: true
-  defp terminal_failure?(app, {:exit, reason}), do: is_pid(app) and missing?(reason)
-  defp terminal_failure?(_, _), do: false
 
   defp current(watcher, app, token) do
     case {state().watcher, get_binding(app)} do

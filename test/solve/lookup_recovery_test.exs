@@ -333,6 +333,95 @@ defmodule Solve.LookupRecoveryTest do
     assert :sys.get_state(watcher).entries[app].delay == 8_000
   end
 
+  for retire <- [:down, :cleanup] do
+    test "named reads before old #{retire} do not retain dead PID interests" do
+      baseline = Process.info(self(), :monitors)
+      name = :lookup_read_before_down
+      on_exit(fn -> stop(name) end)
+      first = App.boot(name)
+      assert Lookup.solve(name, :source).value == 1
+
+      last =
+        Enum.reduce(1..20, first, fn _, old ->
+          GenServer.stop(old)
+          replacement = App.boot(name)
+          assert Lookup.solve(name, :source).value == 1
+          assert Lookup.status(old) == :unknown
+
+          case unquote(retire) do
+            :down ->
+              assert_receive {:solve_lookup_down, _, :process, ^old, _} = down
+              Lookup.handle_message(down)
+
+            :cleanup ->
+              Lookup.cleanup()
+          end
+
+          assert Map.keys(cache().apps) == [replacement]
+          assert Map.keys(Recovery.bindings()) == [name]
+          replacement
+        end)
+
+      assert :ok = Lookup.unsubscribe(name, :source)
+      GenServer.stop(last)
+      assert Recovery.bindings() == %{}
+      assert cache() == %{apps: %{}, aliases: %{}}
+      assert Process.info(self(), :monitors) == baseline
+    end
+  end
+
+  test "old PID death drops only inherited targets, not explicit reads or other aliases" do
+    name = :lookup_live_rebind
+    alias_address = {name, node()}
+    first = App.boot(name)
+    Lookup.solve(alias_address, :source)
+    Lookup.solve(first, :other)
+    for target <- [:source, :other, :off], do: Lookup.solve(name, target)
+    Process.unregister(name)
+    replacement = App.boot(name)
+    on_exit(fn -> stop(replacement) end)
+    assert Lookup.solve(name, :source).value == 1
+    assert Lookup.status(first) == {:connected, first}
+    assert Recovery.get_binding(first).targets == %{source: :item, other: :item, off: :item}
+    # The first explicit read of an inherited inactive ref is a cache hit.
+    assert Lookup.solve(first, :off) == nil
+
+    GenServer.stop(first)
+    assert_receive {:solve_lookup_down, _, :process, ^first, _} = down
+    Lookup.handle_message(down)
+    assert Lookup.status(first) == {:unavailable, :normal}
+    assert Recovery.get_binding(first).targets == %{other: :item, off: :item}
+    assert Lookup.status(alias_address) == {:reconnecting, :normal}
+    assert Lookup.status(name) == {:connected, replacement}
+    for target <- [:source, :other, :off], do: refute(Recovery.visible?(first, target))
+    assert Recovery.visible?(replacement, :source)
+    refute Recovery.visible?(replacement, :other)
+    assert :ok = Lookup.unsubscribe(alias_address, :source)
+    assert :ok = Lookup.unsubscribe(first, :off)
+    assert :ok = Lookup.unsubscribe(first, :other)
+    assert :ok = Lookup.unsubscribe(name, :source)
+    assert Recovery.bindings() == %{}
+  end
+
+  test "inherited PID interest survives disconnection until a probe confirms death" do
+    name = :lookup_rebound_disconnect
+    first = App.boot(name)
+    Lookup.solve(name, :source)
+    monitor = cache().apps[first].monitor
+    Process.unregister(name)
+    replacement = App.boot(name)
+    on_exit(fn -> stop(replacement) end)
+    Lookup.solve(name, :source)
+    GenServer.stop(first)
+    Lookup.handle_message({:solve_lookup_down, monitor, :process, first, :noconnection})
+    assert Lookup.status(first) == {:reconnecting, :noconnection}
+    assert_receive {:solve_lookup, :failed, {_, ^first, _, _, _}} = failure, 1_000
+    Lookup.handle_message(failure)
+    assert Lookup.status(first) == :unknown
+    assert Recovery.state().watcher == nil
+    assert Lookup.status(name) == {:connected, replacement}
+  end
+
   test "repeated app recovery and cancellation release all intent, monitors and registrations" do
     baseline = Process.info(self(), :monitors)
     name = :lookup_recovery_churn
