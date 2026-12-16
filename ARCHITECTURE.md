@@ -101,8 +101,10 @@ late DOWN cannot charge a second failure.
 
 On a crash, the app publishes the stopped value, reconciles dependents, then retries the source.
 More than three failures for a target within five seconds stops the app. Startup failures use
-the same budget. Recent history survives removal/recreation within the window; a timer prunes
-expired history even while idle.
+the same budget. Each start or replacement also has a separate limit of one initial attempt
+plus three retries, so slow failures cannot keep the coordinator retrying indefinitely. Hitting
+either limit stops the app with `:controller_restart_limit_exceeded`. Recent history survives
+removal/recreation within the window; a timer prunes expired history even while idle.
 
 Controller initialization defaults to a 5,000 ms timeout. Apps may set a positive
 `controller_start_timeout` option. Controller shutdown is bounded at 1,000 ms before supervisor

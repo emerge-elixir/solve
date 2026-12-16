@@ -337,7 +337,7 @@ defmodule Solve.Runtime do
     end
   end
 
-  defp start_target(target, spec, params, callbacks, state, dependencies) do
+  defp start_target(target, spec, params, callbacks, state, dependencies, attempt \\ 1) do
     generation = state.generation + 1
     state = %{state | generation: generation}
 
@@ -390,9 +390,8 @@ defmodule Solve.Runtime do
         {:ok, state}
 
       {:error, reason} ->
-        case record_failure(target, reason, state) do
-          {:ok, state} -> start_target(target, spec, params, callbacks, state, dependencies)
-          stop -> stop
+        with {:ok, state} <- record_failure(target, reason, state, attempt) do
+          start_target(target, spec, params, callbacks, state, dependencies, attempt + 1)
         end
     end
   end
@@ -875,21 +874,26 @@ defmodule Solve.Runtime do
     :exit, _reason -> :failed
   end
 
-  defp record_failure(target, reason, state) do
-    history = recent_history(state.restart_history)
-    timestamps = [System.monotonic_time(:millisecond) | Map.get(history, target, [])]
-    state = schedule_pruning(%{state | restart_history: Map.put(history, target, timestamps)})
+  defp record_failure(target, reason, state, attempt \\ 1) do
+    now = System.monotonic_time(:millisecond)
+    previous = Map.get(state.restart_history, target, [])
+    timestamps = [now | recent_timestamps(previous, now)]
+    state = schedule_pruning(put_in(state.restart_history[target], timestamps))
 
-    if length(timestamps) > @restart_limit,
+    # A slow start can span the whole rolling window without ever succeeding.
+    if attempt > @restart_limit or length(timestamps) > @restart_limit,
       do: {:stop, {:controller_restart_limit_exceeded, target, reason}, state},
       else: {:ok, state}
   end
+
+  defp recent_timestamps(timestamps, now),
+    do: Enum.filter(timestamps, &(now - &1 < @restart_window))
 
   defp recent_history(history) do
     now = System.monotonic_time(:millisecond)
 
     Enum.reduce(history, %{}, fn {target, timestamps}, acc ->
-      case Enum.filter(timestamps, &(now - &1 < @restart_window)) do
+      case recent_timestamps(timestamps, now) do
         [] -> acc
         recent -> Map.put(acc, target, recent)
       end
