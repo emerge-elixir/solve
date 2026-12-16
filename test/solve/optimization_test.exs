@@ -195,6 +195,20 @@ defmodule Solve.OptimizationTest do
     assert Controller.subscribe(late).value == 2
   end
 
+  test "event dispatch does not scan the public event list" do
+    pid = start_supervised!({Item, params: true, solve_app: :app})
+    assert Item.__events__() == [:set]
+    assert Item.__solve_event_arity__(:set) == 2
+    assert_raise KeyError, fn -> Item.__solve_event_arity__(:unknown) end
+
+    assert {_, [0, 2]} =
+             counts([{Item, :__events__, 0}, {Item, :set, 2}], fn ->
+               Controller.dispatch(pid, :set, 1)
+               send(pid, {:solve_event, :set, :fixed, :runtime})
+               assert :sys.get_state(pid).state.value == {:fixed, :runtime}
+             end)
+  end
+
   test "graph compilation builds reverse edges once and keeps aliased dependents in rank order" do
     specs = [
       ControllerSpec.controller!(name: :root, module: Item),

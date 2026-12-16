@@ -309,7 +309,6 @@ defmodule Solve.Controller do
 
   defmacro __before_compile__(env) do
     events = Module.get_attribute(env.module, :solve_controller_events) || []
-    definitions = Module.definitions_in(env.module)
 
     handle_info_arities =
       env.module
@@ -318,39 +317,21 @@ defmodule Solve.Controller do
       |> Enum.uniq()
       |> Enum.sort()
 
-    event_arities =
-      Map.new(events, fn event ->
-        arities =
-          definitions
-          |> Enum.reduce([], fn
-            {^event, arity}, acc -> [arity | acc]
-            _, acc -> acc
-          end)
-          |> Enum.sort()
-
-        {event, arities}
-      end)
-
-    validate_event_arities!(event_arities, env)
+    event_arities = resolve_event_arities!(events, env)
     validate_handle_info_arities!(handle_info_arities, env)
-
-    resolved_event_arities = Enum.map(event_arities, fn {event, [arity]} -> {event, arity} end)
     handle_info_arity = List.first(handle_info_arities)
-
-    event_arity_defs =
-      for {event, arity} <- resolved_event_arities do
-        quote do
-          def __solve_event_arity__(unquote(event)), do: unquote(arity)
-        end
-      end
 
     quote do
       @solve_controller_handle_info_arity unquote(handle_info_arity)
 
-      unquote(event_arity_defs)
+      def __solve_event_arities__, do: unquote(Macro.escape(event_arities))
 
-      def __solve_event_arity__(event) when is_atom(event) do
-        raise KeyError, key: event, term: unquote(Macro.escape(Map.new(resolved_event_arities)))
+      if unquote(events == []) do
+        def __solve_event_arity__(event) when is_atom(event),
+          do: raise(KeyError, key: event, term: %{})
+      else
+        def __solve_event_arity__(event) when is_atom(event),
+          do: Map.fetch!(__solve_event_arities__(), event)
       end
 
       def __solve_handle_info_arity__, do: @solve_controller_handle_info_arity
@@ -368,6 +349,17 @@ defmodule Solve.Controller do
         end)
       end
     end
+  end
+
+  defp resolve_event_arities!([], _env), do: %{}
+
+  defp resolve_event_arities!(events, env) do
+    definitions =
+      env.module |> Module.definitions_in() |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+
+    arities = Map.new(events, fn event -> {event, Enum.sort(Map.get(definitions, event, []))} end)
+    validate_event_arities!(arities, env)
+    Map.new(arities, fn {event, [arity]} -> {event, arity} end)
   end
 
   defp validate_event_arities!(event_arities, env) do
@@ -714,23 +706,10 @@ defmodule Solve.Controller do
         payload,
         %{module: module, controller_name: controller_name, solve_app: solve_app} = server_state
       ) do
-    if declared_event?(module, event) do
-      event_arity = module.__solve_event_arity__(event)
-
+    if arity = Map.get(module.__solve_event_arities__(), event) do
       new_state =
         with_solve_app(solve_app, fn ->
-          apply(
-            module,
-            event,
-            event_args(
-              event_arity,
-              payload,
-              server_state.state,
-              server_state.dependencies,
-              server_state.callbacks,
-              server_state.params
-            )
-          )
+          apply(module, event, event_args(arity, payload, server_state))
         end)
 
       server_state = %{server_state | state: new_state}
@@ -835,18 +814,7 @@ defmodule Solve.Controller do
       when handle_info_arity in 3..5 do
     new_state =
       with_solve_app(solve_app, fn ->
-        apply(
-          module,
-          :handle_info,
-          event_args(
-            handle_info_arity,
-            message,
-            server_state.state,
-            server_state.dependencies,
-            server_state.callbacks,
-            server_state.params
-          )
-        )
+        apply(module, :handle_info, event_args(handle_info_arity, message, server_state))
       end)
 
     {:noreply, refresh_exposed_state(%{server_state | state: new_state})}
@@ -920,10 +888,15 @@ defmodule Solve.Controller do
 
   defp format_handle_info_callback(arity), do: "handle_info/#{arity}"
 
-  defp event_args(event_arity, payload, state, dependencies, callbacks, init_params) do
-    [payload, state, dependencies, callbacks, init_params]
-    |> Enum.take(event_arity)
-  end
+  defp event_args(1, payload, _server), do: [payload]
+  defp event_args(2, payload, server), do: [payload, server.state]
+  defp event_args(3, payload, server), do: [payload, server.state, server.dependencies]
+
+  defp event_args(4, payload, server),
+    do: [payload, server.state, server.dependencies, server.callbacks]
+
+  defp event_args(5, payload, server),
+    do: [payload, server.state, server.dependencies, server.callbacks, server.params]
 
   defp with_solve_app(solve_app, fun) when is_function(fun, 0) do
     missing_app = make_ref()
@@ -943,10 +916,6 @@ defmodule Solve.Controller do
 
   defp restore_solve_app(app, _missing_app) do
     Process.put(:solve_app, app)
-  end
-
-  defp declared_event?(module, event) do
-    event in module.__events__()
   end
 
   defp apply_versioned_dependency_update(%{deps_changed?: false} = server_state, update) do

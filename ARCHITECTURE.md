@@ -279,7 +279,8 @@ This raw API does not clear lookup caches or drain queued messages.
   or Solve-style `handle_info` callbacks. Callback functions can use the imported bare helpers.
 - Unknown/stopped targets and virtual collection sources silently ignore dispatch.
 - `controller_pid/2`, `controller_events/2`, and `controller_variant/2` expose routing metadata.
-- Undeclared events are logged and discarded.
+- Controllers group definitions by name at compile time. Dispatch looks up the declared handler
+  arity once and builds only that argument list. Undeclared events are logged and discarded.
 - Direct event messages accept `{:solve_event, event}`, `{:solve_event, event, payload}`,
   and `{:solve_event, event, argument, payload}`. Their handler payloads are `%{}`, `payload`,
   and `{argument, payload}` respectively. All three forms are reserved from controller
