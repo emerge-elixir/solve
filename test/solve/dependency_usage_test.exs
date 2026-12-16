@@ -92,6 +92,14 @@ defmodule Solve.DependencyUsageTest do
     def expose(s, _, _), do: s
   end
 
+  defmodule Imported do
+    use Solve.Controller, events: [:length, :put_in]
+    @impl true
+    def init(_, _), do: %{}
+    def length(n), do: %{n: n}
+    def put_in(n, state, _), do: Map.put(state, :n, n)
+  end
+
   defmodule Legacy do
     def __child_keys__, do: []
   end
@@ -103,6 +111,15 @@ defmodule Solve.DependencyUsageTest do
     for mod <- [Reads, Guard, Match, Hook, Exposure] do
       assert DependencyUsage.reads(mod) == :all, inspect(mod)
     end
+  end
+
+  test "events overlapping imported names keep normal external dispatch" do
+    assert DependencyUsage.reads(Imported) == :all
+    pid = start_supervised!({Imported, params: true})
+    Solve.Controller.dispatch(pid, :length, 1)
+    assert %{n: 1} = Solve.Controller.subscribe(pid)
+    Solve.Controller.dispatch(pid, :put_in, 2)
+    assert %{n: 2} = Solve.Controller.subscribe(pid)
   end
 
   test "raw GenServer access, later code generation and unrelated modules are opaque" do

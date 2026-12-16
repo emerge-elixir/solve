@@ -135,15 +135,6 @@ defmodule Solve.LifecycleDeliveryTest do
     end
   end
 
-  # Exercise the stable-code path without changing the node's boot mode or
-  # making any production module sticky. These fixtures belong to this file.
-  setup do
-    modules = [Source, Row, Capture, CustomSource]
-    for mod <- modules, do: true = :code.stick_mod(mod)
-    on_exit(fn -> for mod <- modules, do: :code.unstick_mod(mod) end)
-    :ok
-  end
-
   test "unused inputs stay in both lifecycle contexts, not in children or row edits" do
     app = start_supervised!({Mixed, name: nil, params: self()})
     child = Solve.controller_pid(app, {:copies, 1})
@@ -337,20 +328,12 @@ defmodule Solve.LifecycleDeliveryTest do
     refute before === after_change
   end
 
-  test "non-sticky children retain full delivery unless running an embedded release" do
-    true = :code.unstick_mod(Row)
+  test "ordinary non-sticky modules omit proven unused inputs regardless of boot mode" do
+    refute :code.is_sticky(Row)
+    refute :code.is_sticky(Source)
     app = start_supervised!({Mixed, name: nil, params: self()})
-    child = Solve.controller_pid(app, {:copies, 1})
     set(app, Solve.controller_pid(app, :catalog), 2)
-
-    case :code.get_mode() do
-      :interactive ->
-        assert map_size(:sys.get_state(child).dependencies) == 6
-        assert :sys.get_state(child).dependencies.catalog.n == 2
-
-      :embedded ->
-        assert_live(child)
-    end
+    for id <- [1, 2], do: assert_live(Solve.controller_pid(app, {:copies, id}))
   end
 
   defp assert_context(n, rank) do

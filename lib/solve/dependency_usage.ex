@@ -33,7 +33,7 @@ defmodule Solve.DependencyUsage do
 
   def __on_definition__(_, _, _, _, _, _), do: :ok
 
-  def compile(module, events, info) do
+  def compile(%Macro.Env{module: module} = env, events, info) do
     # Accumulating attributes are returned newest first. A later hook can
     # replace any definition after analysis, including a generated handler.
     with [{Solve.Controller, :__before_compile__} | _] <-
@@ -42,18 +42,58 @@ defmodule Solve.DependencyUsage do
       keys =
         if Module.get_attribute(module, :solve_observes_updates),
           do: :all,
-          else: inputs(module, events, info)
+          else: inputs(env, events, info)
 
-      Module.put_attribute(module, :solve_dependency_usage, {:v1, keys})
+      Module.put_attribute(module, :solve_dependency_usage, {:v2, keys})
+      local_callbacks(keys, events, info)
     else
-      _ -> opaque(module)
+      _ ->
+        opaque(module)
+        local_callbacks(:unknown, events, info)
+    end
+  end
+
+  # A check followed by apply(module, ...) could cross a code load. Instead
+  # the proof and local captures come from the very same module version.
+  # The captures live for one message only, never in the app or child state.
+  defp local_callbacks(keys, events, info) when is_list(keys) do
+    # Keep the generated function outside the event arity range (1..5).
+    handlers =
+      Enum.flat_map(events, fn {event, arity} ->
+        quote do
+          {:event, unquote(event)} ->
+            {unquote(arity), &(unquote(Macro.var(event, nil)) / unquote(arity))}
+        end
+      end)
+
+    info_handler =
+      if info in 3..5,
+        do: quote(do: {unquote(info), &(handle_info / unquote(info))}),
+        else: info
+
+    clauses =
+      quote do
+        :keys -> unquote(keys)
+        :init -> &init/2
+        :info -> unquote(info_handler)
+        _ -> nil
+      end
+
+    quote do
+      defp __solve_local_callbacks__, do: unquote({:fn, [], handlers ++ clauses})
+    end
+  end
+
+  defp local_callbacks(_, _, _) do
+    quote do
+      defp __solve_local_callbacks__, do: fn _ -> :unknown end
     end
   end
 
   def reads(module) do
     with true <- function_exported?(module, :__solve_deps_changed__, 0),
          true <- function_exported?(module, :__info__, 1),
-         [{:v1, keys}] when is_list(keys) or keys == :all <-
+         [{:v2, keys}] when is_list(keys) or keys == :all <-
            module.__info__(:attributes)[:solve_dependency_usage] do
       keys
     else
@@ -64,12 +104,10 @@ defmodule Solve.DependencyUsage do
   # The graph and lifecycle contexts always use the declared specs. Only the
   # private delivery plan may drop a collection input or silence a stream.
   def delivery_specs(specs) do
-    mode = :code.get_mode()
-
-    Enum.reduce(specs, specs, fn
-      {name, %{variant: :collection, dependency_bindings: [_ | _]} = spec}, acc ->
-        case stable_reads(spec.module, mode) do
-          keys when is_list(keys) -> plan(acc, name, spec, keys, mode)
+    Enum.reduce(specs, {specs, %{}}, fn
+      {_, %{variant: :collection, dependency_bindings: [_ | _]} = spec}, acc ->
+        case reads(spec.module) do
+          keys when is_list(keys) -> plan(acc, spec, keys)
           _ -> acc
         end
 
@@ -78,49 +116,90 @@ defmodule Solve.DependencyUsage do
     end)
   end
 
-  # Don't freeze an inference across a code reload. Embedded releases have
-  # an app-lifetime graph; on interactive nodes only sticky code is stable.
-  defp stable_reads(module, mode) do
-    if mode == :embedded or :code.is_sticky(module), do: reads(module), else: :unknown
-  end
-
-  defp plan(specs, name, spec, keys, mode) do
+  defp plan({specs, plans} = acc, spec, keys) do
     bindings = spec.dependency_bindings
     declared = MapSet.new(bindings, & &1.key)
 
-    if length(keys) < MapSet.size(declared) and Enum.all?(keys, &MapSet.member?(declared, &1)) do
-      # An opaque singleton may implement its own subscription protocol.
-      # Check once per source, not per alias or child.
-      opaque =
-        for source <- spec.dependencies,
-            %{variant: :singleton, module: module} <- [specs[source]],
-            stable_reads(module, mode) == :unknown,
-            into: MapSet.new(),
-            do: source
+    with true <- length(keys) < MapSet.size(declared),
+         true <- Enum.all?(keys, &MapSet.member?(declared, &1)),
+         used = MapSet.new(keys),
+         sources = monitored_sources(specs, bindings, used),
+         {selected, [_ | _] = omitted} <- select(bindings, used, sources) do
+      plan = %{
+        guard: {make_ref(), keys},
+        omitted: omitted,
+        previous: %{},
+        source_names: omitted |> Enum.map(& &1.source) |> Enum.uniq(),
+        monitor_modules: Enum.uniq(Map.values(sources))
+      }
 
-      selected = select(bindings, MapSet.new(keys), opaque)
-      Map.put(specs, name, %{spec | dependency_bindings: selected})
+      delivery = Map.put(specs, spec.name, %{spec | dependency_bindings: selected})
+      {delivery, Map.put(plans, spec.name, plan)}
     else
-      specs
+      _ -> acc
     end
   end
 
-  defp select(bindings, keys, opaque) do
-    Enum.flat_map(bindings, fn binding ->
-      cond do
-        MapSet.member?(keys, binding.key) -> [binding]
-        binding.kind == :collection -> []
-        MapSet.member?(opaque, binding.source) -> [binding]
-        true -> [%{binding | kind: :monitor}]
-      end
-    end)
+  # Opaque singletons may implement their own subscription protocol. Check
+  # once per source rather than once per alias or child.
+  defp monitored_sources(specs, bindings, keys) do
+    candidates =
+      for %{kind: :single, key: key, source: source} <- bindings,
+          not MapSet.member?(keys, key),
+          do: source
+
+    for source <- Enum.uniq(candidates),
+        module = specs[source].module,
+        reads(module) != :unknown,
+        into: %{},
+        do: {source, module}
   end
 
-  defp inputs(module, events, info) do
-    handlers = for {name, arity} <- events, arity >= 3, do: {name, arity}
+  defp select(bindings, keys, sources) do
+    {selected, omitted} =
+      Enum.flat_map_reduce(bindings, [], fn binding, omitted ->
+        cond do
+          MapSet.member?(keys, binding.key) ->
+            {[binding], omitted}
+
+          binding.kind == :collection ->
+            {[], [binding | omitted]}
+
+          Map.has_key?(sources, binding.source) ->
+            {[%{binding | kind: :monitor}], [binding | omitted]}
+
+          true ->
+            {[binding], omitted}
+        end
+      end)
+
+    {selected, Enum.reverse(omitted)}
+  end
+
+  def changed?(%{guard: {_, keys}, monitor_modules: sources}, module) do
+    reads(module) != keys or Enum.any?(sources, &(reads(&1) == :unknown))
+  end
+
+  defp inputs(%{module: module} = env, events, info) do
+    # A local capture must resolve to the same public function as apply/3.
+    # Even generating a capture of an imported name can break compilation.
+    handlers = Map.to_list(events)
     handlers = if info in 3..5, do: [{:handle_info, info} | handlers], else: handlers
-    keys = arguments(module, {:init, 2}, 1) ++ Enum.flat_map(handlers, &arguments(module, &1, 2))
-    Enum.uniq(keys)
+
+    [{:init, 2} | handlers]
+    |> Enum.flat_map(fn callback ->
+      if not Module.defines?(module, callback, :def) or
+           Macro.Env.lookup_import(env, callback) != [] do
+        throw(:all)
+      end
+
+      case callback do
+        {:init, 2} -> arguments(module, callback, 1)
+        {_, arity} when arity >= 3 -> arguments(module, callback, 2)
+        _ -> []
+      end
+    end)
+    |> Enum.uniq()
   catch
     :all -> :all
   end

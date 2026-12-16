@@ -87,11 +87,12 @@ The same conservative rule applies to unknown syntax, missing local keys,
 custom `expose/3` or `deps_changed/3`, raw GenServer extensions, later
 compile hooks, and absent or unrecognized metadata.
 
-The runtime resolves this proof against each spec at app startup. Like the
-static graph, it assumes fixed controller definitions for the app lifetime in
-embedded releases. Restart the Solve app when upgrading those definitions in
-place. Interactive nodes retain full delivery for reloadable modules; only
-sticky code is eligible there. Solve never makes application code sticky.
+The runtime resolves this proof against each spec at app startup. Eligibility
+depends on the controller code, not `Mix.env()`, VM code-loading mode or
+module stickiness. Interactive nodes, including standard Nerves firmware,
+can use the same optimization as embedded releases. Solve never pins code.
+An ambiguous local capture (for example an event name overlapping an import)
+keeps full delivery and ordinary external dispatch.
 
 For an omitted collection key there is no startup value, version, edit,
 repair or subsequent snapshot in the child. An empty first-hop binding list
@@ -100,8 +101,44 @@ monitor-only registration preserves the source's subscriber monitors,
 independent refs, attachment ordering, retries, confirmation and unsubscribe.
 Neither the handshake nor a late confirmation carries the value. No update
 or stopped value goes to the child. Sources still visit these registrations
-when publishing. Opaque or reloadable singleton sources always use the
-original full stream, even for an otherwise unused key.
+when publishing. Opaque singleton sources always use the original full
+stream, even for an otherwise unused key.
+
+### Recompiling a narrowed controller
+
+A narrowed child matches its expected key list against a generated local
+selector for `init/2`, events and messages. That selector supplies both the
+proof and local callback captures from the same BEAM version. A separate
+code check followed by `apply(module, ...)` would race a concurrent load.
+The default exposure is the user state itself. No old callback captures are
+stored, and unchanged contracts need no coordinator round trip. A mismatched
+startup seed is rejected before user initialization and retried with full
+inputs, without charging the restart limit.
+
+On a mismatch a running child requests restoration once and defers events,
+user messages, dependency updates, callback changes and subsequent direct
+reads in order. Internal attachment calls and subscriber cleanup remain
+available. The app checks the target, PID, generation and plan token. It
+also checks for changed contracts and opaque monitor sources on collection
+reconciliation, attachment retries and item subscription handshakes. Either
+path restores the declared bindings for the whole collection for the rest
+of this Solve instance. It does not rerun `params/1` or `collect/1`, restart
+retained children or alter the public graph.
+
+For each omitted source the app keeps a reference to its last accepted
+snapshot per narrowed spec, not per child. Restoration projects the missing
+aliases from that view once, without overwriting live values or running
+hooks. Ordinary synchronization then delivers real changes in binding order,
+including a revision that first detected the reload. Monitor-only refs are
+detached and replaced by fresh live refs, fencing late acknowledgements.
+Queued work resumes with complete inputs. Versions still order each binding,
+not events across independent senders. A restoration can wait for the app;
+private `:sys` inspection is not a barrier for deferred user work.
+
+This supports recompiled Solve callbacks, not arbitrary hot upgrades. Restart
+the Solve app for graph, event declaration or state schema changes, or to
+replace generated GenServer handlers, the subscription protocol or Solve
+itself. An added hook sees subsequent real changes, not a replay of history.
 
 ## Versions and message ordering
 

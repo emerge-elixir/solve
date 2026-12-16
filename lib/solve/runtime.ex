@@ -67,7 +67,7 @@ defmodule Solve.Runtime do
         state = register_subscriber(target, subscriber, state)
         {snapshot, state} = subscribe_target(target, subscriber, state, 0)
         reply = if operation == :snapshot, do: snapshot, else: snapshot.exposed_state
-        {:reply, reply, state}
+        {:reply, reply, reset_attachment_budget(state)}
     end
   end
 
@@ -79,8 +79,9 @@ defmodule Solve.Runtime do
       {:reply, {:error, :reentrant_unsubscribe}, state}
     else
       state = unregister_subscriber(target, subscriber, state)
+      state = if is_pid(pid), do: check_inputs(source_name(target), nil, state), else: state
       result = if subscriber == self(), do: :ok, else: unsubscribe_external(pid, subscriber)
-      {:reply, result, state}
+      {:reply, result, reset_attachment_budget(state)}
     end
   end
 
@@ -121,6 +122,19 @@ defmodule Solve.Runtime do
 
       _ ->
         {:noreply, state}
+    end
+  end
+
+  # A changed callback can run before the next lifecycle traversal. Only a
+  # current child holding this plan's token can request its one-way expansion.
+  def handle_info({:restore_inputs, {name, _} = target, pid, generation, token}, state)
+      when is_pid(pid) and is_reference(token) do
+    with %{pid: ^pid, snapshot: %{version: {^generation, _}}} <- state.targets[target],
+         %{guard: {^token, _}} = plan <- state.input_plans[name] do
+      state = restore_inputs(name, plan, nil, state)
+      {:noreply, reset_attachment_budget(state)}
+    else
+      _ -> {:noreply, state}
     end
   end
 
@@ -231,12 +245,18 @@ defmodule Solve.Runtime do
     end
   end
 
-  defp run_retry({:retry_bindings, target, generation, token, attempt}, state) do
+  defp run_retry({:retry_bindings, target, generation, token, attempt} = message, state) do
     case Map.get(state.targets, target) do
-      %{binding_retry: %{token: ^token, attempt: ^attempt, timer: timer}} when timer != nil ->
-        if target_generation(target, state) == generation,
-          do: sync_bindings(target, state, true),
-          else: state
+      %{
+        snapshot: %{version: {^generation, _}},
+        binding_retry: %{token: ^token, attempt: ^attempt, timer: timer}
+      }
+      when timer != nil ->
+        # Expansion happens at most once and can invalidate this attempt.
+        case check_inputs(source_name(target), nil, state) do
+          ^state -> sync_bindings(target, state, true)
+          restored -> run_retry(message, restored)
+        end
 
       _ ->
         state
@@ -285,10 +305,11 @@ defmodule Solve.Runtime do
         {name, snapshot}
       end)
 
-    delivery = DependencyUsage.delivery_specs(specs)
+    {delivery, plans} = DependencyUsage.delivery_specs(specs)
 
     Map.merge(graph, %{
       delivery_specs: delivery,
+      input_plans: plans,
       supervisor: supervisor,
       start_timeout: start_timeout,
       app_params: params,
@@ -410,6 +431,7 @@ defmodule Solve.Runtime do
 
       :collection ->
         with {:ok, entries, desired} <- collected_entries(spec, params, context),
+             state = check_inputs(name, inputs.dependencies, state),
              {:ok, next, changes} <-
                reconcile_items(state.delivery_specs[name], entries, desired, state, inputs) do
           finish_collection(name, entries, changes, next)
@@ -417,6 +439,92 @@ defmodule Solve.Runtime do
           {:error, reason} -> {:stop, reason, state}
           stop -> stop
         end
+    end
+  end
+
+  defp check_inputs(name, dependencies, %{input_plans: plans} = state)
+       when is_map_key(plans, name) do
+    plan = Map.fetch!(plans, name)
+
+    cond do
+      DependencyUsage.changed?(plan, state.controller_specs_by_name[name].module) ->
+        restore_inputs(name, plan, dependencies, state)
+
+      is_map(dependencies) ->
+        # Remember only references to accepted sources, once per collection.
+        # If the next revision discovers a reload, it still needs a previous
+        # value for each alias. Do not retain extra filtered projections.
+        previous = Map.new(plan.source_names, &{&1, snapshot(&1, state)})
+        put_in(state.input_plans[name].previous, previous)
+
+      true ->
+        state
+    end
+  end
+
+  defp check_inputs(_, _, state), do: state
+
+  # Deoptimize this consumer for the remainder of this app instance. Do not
+  # run params/collect again or overwrite live keys that may already be ahead
+  # of the app. A single shared seed also covers suspended siblings.
+  defp restore_inputs(name, plan, dependencies, state) do
+    spec = Map.fetch!(state.controller_specs_by_name, name)
+    delivery = Map.put(state.delivery_specs, name, spec)
+
+    state = %{
+      state
+      | delivery_specs: delivery,
+        input_plans: Map.delete(state.input_plans, name),
+        collection_inputs: CollectionDelivery.inputs(delivery),
+        collection_bindings: collection_bindings(delivery)
+    }
+
+    {values, versions} = previous_inputs(plan)
+    bindings = seed_bindings(versions)
+    inputs = Map.get(state.collection_inputs, name, %{})
+    keys = for %{kind: :single, key: key} <- plan.omitted, do: key
+
+    # The published ID list is not current if a load interrupts startup.
+    for {{^name, _} = target, record} <- state.targets, reduce: state do
+      acc ->
+        GenServer.cast(
+          record.pid,
+          {:restore_inputs, self(), target_generation(target, acc), plan.guard, values, versions,
+           inputs}
+        )
+
+        # Fence queued monitor-only confirmations with fresh live refs. Leave
+        # unrelated pending attempts and all installed streams in place.
+        acc = Enum.reduce(keys, acc, &detach_monitor(target, &1, &2))
+        acc = update_in(acc.targets[target].bindings, &Map.merge(&1, bindings))
+        sync_bindings(target, acc, false, dependencies)
+    end
+  end
+
+  # Installing a missing input is not a user-visible value change. Seed
+  # the previous view, then let ordinary sync deliver each real change.
+  defp previous_inputs(%{previous: sources}) when map_size(sources) == 0, do: {%{}, %{}}
+
+  defp previous_inputs(%{omitted: omitted, previous: sources}) do
+    Enum.reduce(omitted, {%{}, %{}}, fn binding, {values, versions} ->
+      source = Map.fetch!(sources, binding.source)
+
+      {Map.put(values, binding.key, binding_value(binding, source)),
+       Map.put(versions, binding.key, source.version)}
+    end)
+  end
+
+  defp detach_monitor(target, key, state) do
+    record = state.targets[target]
+    retry = record.binding_retry
+
+    case retry && retry.sources[key] do
+      %{monitor_only: true} = pending ->
+        state = put_in(state.targets[target].binding_retry, remove_pending_binding(retry, key))
+        unsubscribe_binding(pending, state)
+
+      _ ->
+        unsubscribe_binding(record.bindings[key], state)
     end
   end
 
@@ -577,12 +685,35 @@ defmodule Solve.Runtime do
 
     %{
       dependencies: values,
+      full_inputs: dependencies,
+      input_guard: get_in(state.input_plans, [spec.name, :guard]),
       versions: versions,
-      bindings: Map.new(versions, fn {key, version} -> {key, %{pid: nil, version: version}} end)
+      bindings: seed_bindings(versions)
     }
   end
 
-  defp start_target(target, spec, params, callbacks, state, seed, attempt \\ 1) do
+  defp seed_bindings(versions),
+    do: Map.new(versions, fn {key, version} -> {key, %{pid: nil, version: version}} end)
+
+  defp start_target(target, spec, params, callbacks, state, seed, attempt \\ 1)
+
+  # A previous child can invalidate the batch's shared seed mid-start.
+  defp start_target(
+         target,
+         spec,
+         params,
+         callbacks,
+         state,
+         %{input_guard: {_, _}} = seed,
+         attempt
+       )
+       when not is_map_key(state.input_plans, spec.name) do
+    full = state.controller_specs_by_name[spec.name]
+    seed = startup_seed(full, state, seed.full_inputs)
+    start_target(target, full, params, callbacks, state, seed, attempt)
+  end
+
+  defp start_target(target, spec, params, callbacks, state, seed, attempt) do
     generation = state.generation + 1
     state = %{state | generation: generation}
 
@@ -597,6 +728,8 @@ defmodule Solve.Runtime do
       collection_inputs: Map.get(state.collection_inputs, spec.name, %{}),
       callbacks: callbacks
     ]
+
+    opts = if seed.input_guard, do: [{:input_guard, seed.input_guard} | opts], else: opts
 
     child = %{
       id: target,
@@ -634,6 +767,10 @@ defmodule Solve.Runtime do
         state = sync_bindings(target, state, false)
         state = attach_subscribers(target, state)
         {:ok, state}
+
+      {:error, {:solve_inputs_changed, token}} when elem(seed.input_guard, 0) == token ->
+        state = restore_inputs(spec.name, state.input_plans[spec.name], seed.full_inputs, state)
+        start_target(target, spec, params, callbacks, state, seed, attempt)
 
       {:error, reason} ->
         with {:ok, state} <- record_failure(target, reason, state, attempt) do
@@ -1067,6 +1204,10 @@ defmodule Solve.Runtime do
     current = snapshot(target, state)
 
     if current.pid do
+      # An immediate read may beat a direct event's restoration request to
+      # the app. Order the seed before the subscription handshake.
+      state = check_inputs(source_name(target), nil, state)
+
       finish_subscription(
         safe_snapshot(current.pid, subscriber),
         current,
