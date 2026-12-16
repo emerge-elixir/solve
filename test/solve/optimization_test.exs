@@ -219,6 +219,30 @@ defmodule Solve.OptimizationTest do
              end)
   end
 
+  test "accepted item updates do not enumerate or rewrite address bindings" do
+    name = __MODULE__.Aliases
+    app = start_supervised!({Recollect, name: name, params: [{1, true}, {1.0, true}]})
+
+    for address <- [app, name, {name, node()}], id <- [1, 1.0] do
+      assert Lookup.solve(address, {:rows, id}).value == 0
+    end
+
+    assert :ok = Lookup.unsubscribe(name, {:rows, 1})
+    refute Lookup.Recovery.visible?(app, {:rows, 1})
+    assert Lookup.Recovery.visible?(app, {:rows, 1.0})
+    Controller.dispatch(Solve.controller_pid(app, {:rows, 1.0}), :set, 7)
+    assert_receive %Solve.Message{payload: %{controller_name: {:rows, 1.0}}} = msg, 1_000
+
+    patterns = [{Lookup.Recovery, :bindings, 0}, {Lookup.Recovery, :store, 1}]
+
+    assert {%{^app => %{refs: [{:rows, 1.0}]}}, [0, 0]} =
+             counts(patterns, fn -> Lookup.handle_message(msg) end)
+
+    assert Lookup.solve(name, {:rows, 1.0}).value == 7
+    assert :ok = Lookup.unsubscribe(app, {:rows, 1.0})
+    refute Lookup.Recovery.visible?(app, {:rows, 1.0})
+  end
+
   test "a new address for an existing ref records intent once, not on every read" do
     app = start_supervised!({Graph, name: __MODULE__.Named})
     Lookup.solve(__MODULE__.Named, :sum)

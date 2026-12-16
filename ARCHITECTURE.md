@@ -335,7 +335,10 @@ nor selects cookies, peers or application authority.
 The watcher owns no controller subscriptions or data cache. It returns fenced candidate PIDs;
 the consumer sends its own subscribe/unsubscribe requests, preserving sender ordering. Recovery
 rounds have a finite shared request budget. Partial snapshots and newer pushes are staged in
-the consumer's refs until that binding's wanted set is ready. Then `handle_solve_updated/2`
+the consumer's refs until that binding's wanted set is ready. The consumer indexes the number
+of connected addresses owning each exact `{app_pid, target}`. This determines push visibility
+without scanning addresses; a staged ref alone never counts. These counts do not change the
+shared unsubscribe semantics. Once the binding's wanted set is ready, `handle_solve_updated/2`
 runs even for unchanged values, allowing the UI to replace obsolete event routes. Reconnection
 to a surviving app PID still resubscribes: the app may have retired the old subscriber.
 

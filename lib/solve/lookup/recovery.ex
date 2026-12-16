@@ -7,7 +7,14 @@ defmodule Solve.Lookup.Recovery do
   @watcher_tag :solve_lookup_watcher_down
 
   def state,
-    do: Process.get(@key, %{bindings: %{}, watcher: nil, restart: nil, notifications: %{}})
+    do:
+      Process.get(@key, %{
+        bindings: %{},
+        visible: %{},
+        watcher: nil,
+        restart: nil,
+        notifications: %{}
+      })
 
   def get_binding(app), do: state().bindings[app]
   def bindings, do: state().bindings
@@ -28,7 +35,7 @@ defmodule Solve.Lookup.Recovery do
     case get_binding(app) do
       # An explicit PID read can be a cache hit, even for an inactive target.
       %{inherited: inherited} = b when is_map_key(inherited, target) ->
-        put(app, %{b | inherited: Map.delete(inherited, target)})
+        put(app, %{b | inherited: Map.delete(inherited, target)}, {:target, target})
         pending!(app)
 
       %{phase: phase} = b when phase != :connected ->
@@ -55,18 +62,14 @@ defmodule Solve.Lookup.Recovery do
     end
   end
 
-  def visible?(pid, target) do
-    Enum.any?(bindings(), fn {_, b} ->
-      b.pid == pid and b.phase == :connected and Map.has_key?(b.targets, target)
-    end)
-  end
+  def visible?(pid, target), do: Map.has_key?(state().visible, {pid, target})
 
   def remember(app, pid, target, kind, config) do
     old = get_binding(app)
 
     retain_previous(old, pid)
     b = binding_for(old, pid, config)
-    put(app, %{b | targets: Map.put(b.targets, target, kind)})
+    put(app, %{b | targets: Map.put(b.targets, target, kind)}, {:target, target})
   end
 
   def failed_acquisition(app, pid, target, kind, reason, config) do
@@ -114,7 +117,7 @@ defmodule Solve.Lookup.Recovery do
             else: b.phase
 
         next = %{b | targets: targets, inherited: Map.delete(b.inherited, target), phase: phase}
-        put(address, next)
+        put(address, next, {:target, target})
     end
   end
 
@@ -284,16 +287,51 @@ defmodule Solve.Lookup.Recovery do
     end
   end
 
-  defp put(app, b) do
+  defp put(app, b, change \\ :all) do
     previous = status(app)
     s = state()
-    store(%{s | bindings: Map.put(s.bindings, app, b)})
+    visible = update_visibility(s.visible, s.bindings[app], b, change)
+    store(%{s | bindings: Map.put(s.bindings, app, b), visible: visible})
     next = status(app)
 
     unless phase(previous) == phase(next) or (previous == :unknown and b.phase == :connected) do
       s = state()
       if map_size(s.notifications) == 0, do: send(self(), {:solve_lookup, :notify, nil})
       store(%{s | notifications: Map.put(s.notifications, app, next)})
+    end
+  end
+
+  # Count connected addresses, not reads. A staged recovery ref is hidden
+  # unless another connected address owns the same canonical PID and target.
+  defp update_visibility(
+         index,
+         %{phase: :connected, pid: pid, targets: old},
+         %{phase: :connected, pid: pid, targets: new},
+         {:target, target}
+       ) do
+    # Adding one target to a large binding must not reindex the others.
+    case {Map.has_key?(old, target), Map.has_key?(new, target)} do
+      {false, true} -> add_owner(index, {pid, target})
+      {true, false} -> drop_owner(index, {pid, target})
+      _ -> index
+    end
+  end
+
+  defp update_visibility(index, old, new, _change) do
+    index |> each_owned(old, &drop_owner/2) |> each_owned(new, &add_owner/2)
+  end
+
+  defp each_owned(index, %{phase: :connected, pid: pid, targets: targets}, fun) do
+    Enum.reduce(targets, index, fn {target, _}, acc -> fun.(acc, {pid, target}) end)
+  end
+
+  defp each_owned(index, _binding, _fun), do: index
+  defp add_owner(index, key), do: Map.update(index, key, 1, &(&1 + 1))
+
+  defp drop_owner(index, key) do
+    case Map.fetch!(index, key) do
+      1 -> Map.delete(index, key)
+      count -> Map.put(index, key, count - 1)
     end
   end
 
@@ -307,6 +345,7 @@ defmodule Solve.Lookup.Recovery do
     store(%{
       s
       | bindings: Map.delete(s.bindings, app),
+        visible: each_owned(s.visible, s.bindings[app], &drop_owner/2),
         notifications: Map.delete(s.notifications, app)
     })
   end

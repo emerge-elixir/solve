@@ -128,6 +128,7 @@ defmodule Solve.LookupRecoveryTest do
     assert_receive {:snapshot, :source, ^view}, 1_000
     eventually(fn -> match?({:reconnecting, _}, run(view, fn -> Lookup.status(name) end)) end)
     assert run(view, fn -> Map.keys(cache().apps[replacement].refs) end) == [:other]
+    refute run(view, fn -> Recovery.visible?(replacement, :other) end)
 
     send(
       view,
@@ -145,6 +146,7 @@ defmodule Solve.LookupRecoveryTest do
     GenServer.cast(replacement, :open)
     assert_receive {:rendered, ^view, %{^replacement => _}, [1, 3]}, 1_000
     assert run(view, fn -> Lookup.status(name) end) == {:connected, replacement}
+    assert run(view, fn -> Recovery.visible?(replacement, :other) end)
   end
 
   test "canceling a pending target completes the rest without resurrecting it" do
@@ -508,6 +510,7 @@ defmodule Solve.LookupRecoveryTest do
     name = :lookup_independent_bindings
     app = start_supervised!({PartialApp, owner: self(), name: name})
     assert Lookup.solve(app, :other).value == 2
+    assert Lookup.solve(name, :other).value == 2
     assert catch_exit(Lookup.solve(name, :source))
     assert {:reconnecting, _} = Lookup.status(name)
     assert Lookup.status(app) == {:connected, app}
