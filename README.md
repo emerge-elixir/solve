@@ -49,6 +49,10 @@ def deps do
 end
 ```
 
+When upgrading from 0.3 to 0.4, restart the Solve application and any
+long-lived processes using `Solve.Lookup`. Loading new code alone does not
+migrate running controllers or cached subscriptions.
+
 ## Writing an application
 
 Building block of Solve application is a **controller**, for a controller to
@@ -109,7 +113,10 @@ you also receive a message with new information whenever it changes.
 
 A controller cannot subscribe to itself. As of Solve 0.4, `Solve.subscribe` and
 `Solve.Lookup.solve` return `{:error, :reentrant_subscribe}` in that case.
-Inside a controller callback, use its state argument instead.
+Inside a controller callback, use its state argument instead. During startup,
+the app is waiting for the controller to finish initializing. Calling back into
+the app from `init/2`, the initial `deps_changed/3` or the initial `expose/3`
+can time out before the app can reject the subscription.
 
 You can unsubscribe using:
 ```elixir

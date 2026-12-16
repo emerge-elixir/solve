@@ -83,6 +83,9 @@ defmodule Solve do
   cached snapshot and schedules bounded attachment retries without restarting it.
   Returns `{:error, :reentrant_subscribe}` without registering interest if the
   target controller is the caller or the requested subscriber.
+
+  Do not call this from a controller during initialization. The app is waiting
+  for the controller to start and cannot handle the call, even to reject it.
   """
   @spec subscribe(GenServer.server(), controller_target(), pid()) ::
           map() | nil | {:error, :reentrant_subscribe}
