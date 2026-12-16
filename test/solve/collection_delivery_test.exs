@@ -113,6 +113,8 @@ defmodule Solve.CollectionDeliveryTest do
 
     Controller.subscribe(sink)
     Controller.subscribe(reference)
+    filtered = Solve.controller_pid(app, :filtered)
+    dynamic = Solve.controller_pid(app, :dynamic)
     reordered = Enum.reverse(@entries)
     replaced = List.replace_at(reordered, 0, {false, {2, :new}})
     edits = for i <- 1..16, do: {{:rows, Enum.at([1, 1.0, nil, false], rem(i, 4))}, i}
@@ -121,6 +123,8 @@ defmodule Solve.CollectionDeliveryTest do
       {{:rows, 1}, 3},
       {{:rows, 1}, 3.0},
       {{:rows, 1}, 3.0},
+      {{:rows, 1.0}, -1},
+      {{:rows, nil}, 0},
       {:layout, reordered},
       {:layout, replaced},
       {:layout, []},
@@ -145,10 +149,15 @@ defmodule Solve.CollectionDeliveryTest do
       assert views.dependencies.first === snapshot.exposed_state
       assert views.dependencies.second === snapshot.exposed_state
 
-      assert views.dependencies.positive ===
-               Collection.new(
-                 Enum.filter(snapshot.exposed_state, fn {_, row} -> row.value > 0 end)
-               )
+      projection =
+        Collection.new(Enum.filter(snapshot.exposed_state, fn {_, row} -> row.value > 0 end))
+
+      assert views.dependencies.positive === projection
+      compact = :sys.get_state(filtered)
+      full = :sys.get_state(dynamic)
+      assert full.dependencies.positive === projection
+      assert full.dependency_versions.positive == snapshot.version
+      assert Map.take(compact, fields) === Map.take(full, fields)
     end
 
     assert notifications(sink) === notifications(reference)

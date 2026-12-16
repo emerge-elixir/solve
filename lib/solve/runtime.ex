@@ -842,17 +842,21 @@ defmodule Solve.Runtime do
 
   defp binding_value(%{kind: :collection, filter: filter}, source) when is_function(filter, 2) do
     collection = source.exposed_state
-
-    {ids, items} =
-      Enum.reduce(collection.ids, {[], %{}}, fn id, {ids, items} = acc ->
-        value = Map.fetch!(collection.items, id)
-        if filter.(id, value), do: {[id | ids], Map.put(items, id, value)}, else: acc
-      end)
-
-    %Collection{ids: Enum.reverse(ids), items: items}
+    filter_rows(collection.ids, collection.items, filter, [], %{})
   end
 
   defp binding_value(_binding, source), do: source.exposed_state
+
+  defp filter_rows([], _rows, _filter, ids, items),
+    do: %Collection{ids: Enum.reverse(ids), items: items}
+
+  defp filter_rows([id | rest], rows, filter, ids, items) do
+    value = Map.fetch!(rows, id)
+
+    if filter.(id, value),
+      do: filter_rows(rest, rows, filter, [id | ids], Map.put(items, id, value)),
+      else: filter_rows(rest, rows, filter, ids, items)
+  end
 
   defp unsubscribe_binding(%{pid: pid, ref: ref}, state) when is_pid(pid) do
     {_, state} =
