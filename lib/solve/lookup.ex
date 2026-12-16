@@ -25,7 +25,7 @@ defmodule Solve.Lookup do
     @moduledoc false
 
     @enforce_keys [:app, :controller_name, :kind]
-    defstruct [:app, :controller_name, :kind, :value, :version]
+    defstruct [:app, :controller_name, :kind, :value, :version, :events]
   end
 
   defmodule Updated do
@@ -153,12 +153,19 @@ defmodule Solve.Lookup do
     end
   end
 
-  @spec solve(target()) :: map() | nil
+  @spec solve(target()) :: map() | nil | {:error, :reentrant_subscribe}
   def solve(target), do: solve(nil, target)
 
-  @spec solve(GenServer.server() | nil, target()) :: map() | nil
+  @doc """
+  Reads a controller's exposed value. A controller looking up its own target
+  receives `{:error, :reentrant_subscribe}` without acquiring an interest.
+  """
+  @spec solve(GenServer.server() | nil, target()) :: map() | nil | {:error, :reentrant_subscribe}
   def solve(app, target) do
     case read_ref(app, target, :item) do
+      {:error, :reentrant_subscribe} = error ->
+        error
+
       nil ->
         nil
 
@@ -183,6 +190,9 @@ defmodule Solve.Lookup do
       %Ref{} ->
         raise ArgumentError,
               "Solve.Lookup.collection/2 requires a collection source, got singleton #{inspect(source)}"
+
+      {:error, :reentrant_subscribe} ->
+        raise ArgumentError, "Solve.Lookup.collection/2 cannot subscribe to its own controller"
 
       nil ->
         raise ArgumentError,
@@ -451,7 +461,7 @@ defmodule Solve.Lookup do
 
   defp accept_update(update, current) do
     if current.kind == update.kind and Update.newer?(update.version, current.version) do
-      ref = %{current | value: augment_value(update), version: update.version}
+      ref = install_snapshot(current, update)
       Process.put(@cache_key, put_in(cache(), [:apps, ref.app, :refs, ref.controller_name], ref))
 
       updated =
@@ -497,12 +507,14 @@ defmodule Solve.Lookup do
     app = context_app!(app)
     Recovery.request(app, target, kind)
 
-    case cached_ref(app, target, kind) do
+    resolution = cached_pid(app)
+
+    case cached_ref(app, resolution, target, kind) do
       {:warm, ref} ->
         ref
 
       nil ->
-        acquire(app, target, kind)
+        acquire(app, target, kind, resolution)
 
       ref ->
         record_binding(app, ref, Recovery.config_for(ref.app))
@@ -512,21 +524,29 @@ defmodule Solve.Lookup do
 
   defp cached_pid(app) do
     cond do
-      is_pid(app) -> app
-      Transport.remote_name?(app) -> cache().aliases[app]
-      not Map.has_key?(cache().aliases, app) -> nil
-      true -> GenServer.whereis(app)
+      is_pid(app) ->
+        {app, :resolve_on_miss}
+
+      Transport.remote_name?(app) ->
+        {cache().aliases[app], :resolve_on_miss}
+
+      not Map.has_key?(cache().aliases, app) ->
+        {nil, :resolve_on_miss}
+
+      true ->
+        # A local alias must follow live rebinding. Start the clock here but
+        # defer timeout configuration and validation until a cache miss.
+        started_at = System.monotonic_time(:millisecond)
+        {GenServer.whereis(app), started_at}
     end
   end
 
-  defp cached_ref(app, target, kind) do
-    pid = cached_pid(app)
+  defp cached_ref(_app, {nil, _}, _target, _kind), do: nil
+
+  defp cached_ref(app, {pid, _}, target, kind) do
     ref = lookup_ref(pid, target)
 
     cond do
-      pid == nil ->
-        nil
-
       locally_dead?(pid) ->
         retire_app(pid, :noproc)
         Recovery.pending!(app)
@@ -559,22 +579,23 @@ defmodule Solve.Lookup do
     Recovery.pending!(app)
   end
 
-  defp acquire(app, target, kind) do
+  defp acquire(app, target, kind, resolution) do
     config = Watcher.config!()
-    deadline = Transport.deadline(config.timeout)
-    pid = acquire_pid(app, target, kind, config, deadline)
+    {pid, deadline} = acquire_pid(app, target, kind, config, resolution)
 
-    if lookup_ref(pid, target) != nil and not Recovery.visible?(pid, target),
+    cached = lookup_ref(pid, target)
+
+    if cached != nil and not Recovery.visible?(pid, target),
       do: pending_read(app, pid, target, kind)
 
     try do
-      case lookup_ref(pid, target) || restore_ref(pid, target, deadline) do
-        nil ->
-          nil
-
-        ref ->
+      case cached || restore_ref(pid, target, deadline) do
+        %Ref{} = ref ->
           record_binding(app, ref, config)
           ref
+
+        other ->
+          other
       end
     catch
       :exit, reason ->
@@ -583,8 +604,15 @@ defmodule Solve.Lookup do
     end
   end
 
-  defp acquire_pid(app, target, kind, config, deadline) do
-    Transport.resolve!(app, deadline)
+  defp acquire_pid(app, target, kind, config, resolution) do
+    case resolution do
+      {_, :resolve_on_miss} ->
+        deadline = Transport.deadline(config.timeout)
+        {Transport.resolve!(app, deadline), deadline}
+
+      {pid, started_at} ->
+        {Transport.named!(app, pid), Transport.deadline(config.timeout, started_at)}
+    end
   catch
     :exit, reason ->
       Recovery.failed_acquisition(app, nil, target, kind, reason, config)
@@ -603,9 +631,12 @@ defmodule Solve.Lookup do
     deadline = Transport.deadline(binding.config.timeout)
 
     Enum.each(binding.targets, fn {target, kind} ->
-      ref = lookup_ref(pid, target) || restore_ref(pid, target, deadline)
-      if ref == nil, do: throw({:unknown_target, target})
-      if ref.kind != kind, do: throw({:changed_kind, target})
+      case lookup_ref(pid, target) || restore_ref(pid, target, deadline) do
+        %Ref{kind: ^kind} -> :ok
+        %Ref{} -> throw({:changed_kind, target})
+        nil -> throw({:unknown_target, target})
+        {:error, reason} -> throw(reason)
+      end
     end)
 
     if not is_pid(app) do
@@ -635,6 +666,7 @@ defmodule Solve.Lookup do
 
   defp restore_ref(pid, target, deadline) do
     case Solve.subscribe_snapshot(pid, target, self(), Transport.remaining!(deadline)) do
+      {:error, :reentrant_subscribe} = error -> error
       nil -> nil
       update -> put_ref(update)
     end
@@ -659,15 +691,8 @@ defmodule Solve.Lookup do
   defp disconnect_reason(_), do: :noconnection
 
   defp put_ref(update) do
-    value = augment_value(update)
-
-    ref = %Ref{
-      app: update.app,
-      controller_name: update.controller_name,
-      kind: update.kind,
-      version: update.version,
-      value: value
-    }
+    ref = %Ref{app: update.app, controller_name: update.controller_name, kind: update.kind}
+    ref = install_snapshot(ref, update)
 
     cache = cache()
 
@@ -681,22 +706,51 @@ defmodule Solve.Lookup do
     ref
   end
 
+  defp install_snapshot(ref, update) do
+    events = if update.kind == :collection, do: update.events
+    %{ref | value: augment_value(update, ref), version: update.version, events: events}
+  end
+
   defp augment_value(
-         %Update{kind: :collection, exposed_state: %Solve.Collection{} = collection} = update
+         %Update{kind: :collection, exposed_state: %Solve.Collection{} = collection} = update,
+         previous
        ) do
+    routes = update.routes || %{}
+    events = update.events || []
+
+    cached =
+      case previous do
+        %Ref{events: ^events, value: %Solve.Collection{items: items}} -> items
+        _ -> %{}
+      end
+
     items =
-      Map.new(collection.items, fn {id, item} ->
-        pid = Map.get(update.routes || %{}, id)
-        {id, Map.put(validate_item!(item), @events_key, direct_events(pid, update.events))}
-      end)
+      :maps.map(
+        fn id, item ->
+          pid = Map.get(routes, id)
+          Map.put(validate_item!(item), @events_key, collection_events(cached, id, pid, events))
+        end,
+        collection.items
+      )
 
     %{collection | items: items}
   end
 
-  defp augment_value(%Update{exposed_state: nil}), do: nil
+  defp augment_value(%Update{exposed_state: nil}, _previous), do: nil
 
-  defp augment_value(%Update{exposed_state: value} = update) do
+  defp augment_value(%Update{exposed_state: value} = update, _previous) do
     Map.put(validate_item!(value), @events_key, direct_events(update.pid, update.events))
+  end
+
+  defp collection_events(_cached, _id, _pid, []), do: %{}
+
+  defp collection_events(cached, id, pid, [first | _] = events) do
+    # Every binding in a row routes to the same PID. Check one after matching
+    # the full event list, rather than retaining a second ID-to-PID map.
+    case cached do
+      %{^id => %{@events_key => %{^first => {^pid, _}} = bindings}} -> bindings
+      _ -> direct_events(pid, events)
+    end
   end
 
   defp direct_events(pid, events) when is_pid(pid) do

@@ -1,11 +1,7 @@
-defmodule Solve.UnsubscribeTest do
-  use ExUnit.Case, async: false
-
-  alias Solve.Collection
-  alias Solve.Controller
-  alias Solve.DependencyUpdate
-  alias Solve.Message
-  alias Solve.Update
+defmodule Solve.UnsubscribeFixture do
+  import ExUnit.Assertions
+  import ExUnit.Callbacks
+  alias Solve.{Controller, Update}
 
   defmodule Value do
     use Solve.Controller, events: [:set, :run]
@@ -76,6 +72,64 @@ defmodule Solve.UnsubscribeTest do
 
     def handle_info(message, messages), do: {:noreply, [message | messages]}
   end
+
+  def app, do: start_supervised!({App, name: nil})
+
+  def worker do
+    start_supervised!(Supervisor.child_spec({Mailbox, []}, id: make_ref()))
+  end
+
+  # The marker and all preceding updates originate from the same publisher.
+  def barrier(publisher, worker) do
+    caller = self()
+    tag = make_ref()
+
+    :sys.replace_state(publisher, fn state ->
+      send(worker, {:barrier, caller, tag})
+      state
+    end)
+
+    assert_receive {^tag, messages}, 1_000
+    messages
+  end
+
+  def set(app, target, value) do
+    pid = Solve.controller_pid(app, target)
+    Controller.dispatch(pid, :set, value)
+    assert %Update{exposed_state: %{value: ^value}} = Controller.subscribe_snapshot(pid, app)
+
+    eventually(fn ->
+      :sys.get_state(app).targets[target].snapshot.exposed_state == %{value: value}
+    end)
+  end
+
+  def suspended(pid, fun) do
+    :sys.suspend(pid)
+
+    try do
+      fun.()
+    after
+      :sys.resume(pid)
+    end
+  end
+
+  def eventually(fun, attempts \\ 100)
+  def eventually(fun, 0), do: assert(fun.())
+
+  def eventually(fun, attempts) do
+    if not fun.() do
+      Process.sleep(10)
+      eventually(fun, attempts - 1)
+    end
+  end
+end
+
+defmodule Solve.UnsubscribeTest do
+  use ExUnit.Case, async: false
+
+  import Solve.UnsubscribeFixture, except: [app: 0]
+  alias Solve.{Collection, Controller, DependencyUpdate, Message, Update}
+  alias Solve.UnsubscribeFixture.{App, Value}
 
   defmodule Faulty do
     use GenServer
@@ -346,86 +400,37 @@ defmodule Solve.UnsubscribeTest do
     end)
   end
 
-  test "controller timeout removes interest and an idempotent retry confirms queued detach" do
+  test "self-subscription is rejected before registration for singleton and item targets" do
     app = app()
-    source = Solve.controller_pid(app, :source)
-    worker = worker()
-    Solve.subscribe(app, :source, worker)
+    set(app, :catalog, [{1, :row}])
+    owner = self()
 
-    suspended(source, fn ->
-      assert {:error, :timeout} = Solve.unsubscribe(app, :source, worker)
-      refute Map.has_key?(:sys.get_state(app).subscribers, :source)
-      assert Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, worker)
-      assert {:error, :timeout} = Solve.unsubscribe(app, :source, worker)
-    end)
+    for target <- [:source, {:items, 1}] do
+      pid = Solve.controller_pid(app, target)
+      before = :sys.get_state(app)
+      controller = :sys.get_state(pid)
 
-    assert :ok = Solve.unsubscribe(app, :source, worker)
-    assert Solve.controller_pid(app, :source) == source
-    refute Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, worker)
-    assert :sys.get_state(app).pending_attachments == %{}
-  end
+      assert {:error, :reentrant_subscribe} = Solve.subscribe(app, target, pid)
+      assert {:error, :reentrant_subscribe} = Solve.subscribe_snapshot(app, target, pid)
+      assert {:error, :reentrant_subscribe} = Controller.subscribe(pid, pid)
+      assert {:error, :reentrant_subscribe} = Controller.subscribe_snapshot(pid, pid)
 
-  test "queued detach cannot overtake resubscribe to the same controller" do
-    app = app()
-    source = Solve.controller_pid(app, :source)
-    worker = worker()
-    Solve.subscribe(app, :source, worker)
+      assert {:error, :reentrant_subscribe} =
+               Controller.subscribe_with(pid, pid, &Function.identity/1)
 
-    suspended(source, fn ->
-      assert {:error, :timeout} = Solve.unsubscribe(app, :source, worker)
-      assert %{value: 1} = Solve.subscribe(app, :source, worker)
-    end)
+      assert {:error, :reentrant_subscribe} = Controller.subscribe_dependency(pid, pid, :input)
 
-    # Repeat subscribe to acknowledge the queued requests and consume the retry chain.
-    Solve.subscribe(app, :source, worker)
-    barrier(source, worker)
-    set(app, :source, 9)
-    assert [%Message{payload: %Update{exposed_state: %{value: 9}}}] = barrier(source, worker)
-    assert :sys.get_state(app).pending_attachments == %{}
-  end
+      assert {:error, :reentrant_subscribe} =
+               Controller.subscribe_dependency(pid, {pid, make_ref()}, :input)
 
-  test "retry tokens prevent old work from acting on a new pending chain" do
-    app = app()
-    source = Solve.controller_pid(app, :source)
-    worker = worker()
-    key = {:source, worker}
+      Controller.dispatch(pid, :run, fn ->
+        send(owner, {Solve.subscribe(app, target), Controller.subscribe(self())})
+      end)
 
-    suspended(source, fn ->
-      Solve.subscribe(app, :source, worker)
-      {generation, old_token} = :sys.get_state(app).pending_attachments[key]
-      assert {:error, :timeout} = Solve.unsubscribe(app, :source, worker)
-      refute Map.has_key?(:sys.get_state(app).pending_attachments, key)
-      send(app, {:retry_attachment, :source, worker, generation, old_token, 1})
-      assert :sys.get_state(app).pending_attachments == %{}
-      Solve.subscribe(app, :source, worker)
-      {^generation, new_token} = :sys.get_state(app).pending_attachments[key]
-      assert new_token != old_token
-      send(app, {:retry_attachment, :source, worker, generation, old_token, 3})
-      assert :sys.get_state(app).pending_attachments[key] == {generation, new_token}
-    end)
-
-    Solve.subscribe(app, :source, worker)
-    assert :sys.get_state(app).pending_attachments == %{}
-  end
-
-  test "subscriber death clears pending work and stale retries cannot reattach it" do
-    app = app()
-    source = Solve.controller_pid(app, :source)
-    worker = worker()
-
-    suspended(source, fn ->
-      Solve.subscribe(app, :source, worker)
-      {generation, token} = :sys.get_state(app).pending_attachments[{:source, worker}]
-      GenServer.stop(worker)
-      eventually(fn -> :sys.get_state(app).pending_attachments == %{} end)
-      send(app, {:retry_attachment, :source, worker, generation, token, 1})
-      assert :sys.get_state(app).subscribers == %{}
-      assert :sys.get_state(app).subscriber_monitors == %{}
-    end)
-
-    eventually(fn ->
-      not Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, worker)
-    end)
+      assert_receive {{:error, :reentrant_subscribe}, {:error, :reentrant_subscribe}}
+      assert :sys.get_state(app) == before
+      assert :sys.get_state(pid) == controller
+    end
   end
 
   test "reentrant calls reject before mutation but explicit app interest can be removed" do
@@ -456,57 +461,6 @@ defmodule Solve.UnsubscribeTest do
     assert_receive {:observer_removed, :ok}, 1_000
     assert :sys.get_state(app).subscribers.source == MapSet.new([worker])
     assert Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, app)
-  end
-
-  test "outer app timeout does not confirm logical removal or cancel the request" do
-    app = app()
-    worker = worker()
-    source = Solve.controller_pid(app, :source)
-    Solve.subscribe(app, :source, worker)
-
-    suspended(app, fn ->
-      assert {:timeout, _} = catch_exit(Solve.unsubscribe(app, :source, worker))
-      assert MapSet.member?(:sys.get_state(app).subscribers.source, worker)
-      assert Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, worker)
-    end)
-
-    Solve.controller_pid(app, :source)
-    refute Map.has_key?(:sys.get_state(app).subscribers, :source)
-    refute Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, worker)
-  end
-
-  test "indirect callback cycles time out and unwind without restarting controllers" do
-    app = app()
-    a = Solve.controller_pid(app, :source)
-    b = Solve.controller_pid(app, :other)
-    worker = worker()
-    Solve.subscribe(app, :other, worker)
-    caller = self()
-
-    Controller.dispatch(a, :run, fn ->
-      send(caller, {:a_waiting, self()})
-
-      receive do
-        :begin_unsubscribe ->
-          send(caller, {:cycle_unsubscribe, Solve.unsubscribe(app, :other, worker)})
-      end
-    end)
-
-    assert_receive {:a_waiting, ^a}
-
-    Controller.dispatch(b, :run, fn ->
-      send(caller, {:b_waiting, self()})
-      GenServer.call(a, :barrier)
-      send(caller, :cycle_finished)
-    end)
-
-    assert_receive {:b_waiting, ^b}
-    send(a, :begin_unsubscribe)
-    assert_receive {:cycle_unsubscribe, {:error, :timeout}}, 2_000
-    assert_receive :cycle_finished, 1_000
-    assert :ok = Solve.unsubscribe(app, :other, worker)
-    assert Solve.controller_pid(app, :source) == a
-    assert Solve.controller_pid(app, :other) == b
   end
 
   test "app callbacks retain normal GenServer self-call exit behavior" do
@@ -597,6 +551,47 @@ defmodule Solve.UnsubscribeTest do
     end
   end
 
+  test "subscriber DOWN removes only that PID's targets and refs across a disconnect wave" do
+    app = app()
+    source = Solve.controller_pid(app, :source)
+    Solve.subscribe(app, :source)
+    Solve.subscribe(app, {:items, 1.0})
+    before = :sys.get_state(app)
+    controller = :sys.get_state(source)
+    clients = for _ <- 1..50, do: spawn(fn -> Process.sleep(:infinity) end)
+    on_exit(fn -> Enum.each(clients, &Process.exit(&1, :kill)) end)
+
+    for {pid, id} <- Enum.with_index(clients, 1) do
+      for target <- [:source, :source, {:items, id}, {:items, 1.0}] do
+        Solve.subscribe(app, target, pid)
+      end
+
+      {:ok, _, _} = Controller.subscribe_dependency(source, pid, :input)
+      {:ok, _, _} = Controller.subscribe_with(source, pid, &Function.identity/1)
+    end
+
+    first = hd(clients)
+
+    assert :sys.get_state(app).subscriber_targets[first] ==
+             MapSet.new([:source, {:items, 1}, {:items, 1.0}])
+
+    assert MapSet.size(:sys.get_state(source).subscription_refs_by_pid[first]) == 3
+    assert :ok = Solve.unsubscribe(app, {:items, 1}, first)
+    assert :ok = Solve.unsubscribe(app, :source, first)
+    assert :sys.get_state(app).subscriber_targets[first] === {:items, 1.0}
+    assert MapSet.size(:sys.get_state(source).subscription_refs_by_pid[first]) == 2
+
+    Enum.each(clients, &Process.exit(&1, :kill))
+    eventually(fn -> :sys.get_state(app).subscriber_monitors == before.subscriber_monitors end)
+    eventually(fn -> :sys.get_state(source).subscribers == controller.subscribers end)
+    assert :sys.get_state(app).subscriber_targets == before.subscriber_targets
+    assert :sys.get_state(app).subscribers == before.subscribers
+    assert :sys.get_state(source).subscription_refs_by_pid == controller.subscription_refs_by_pid
+
+    assert :sys.get_state(source).subscriber_monitor_refs_by_pid ==
+             controller.subscriber_monitor_refs_by_pid
+  end
+
   test "subscription churn leaves no retained targets, monitors, or retry entries" do
     app = app()
     worker = worker()
@@ -612,6 +607,7 @@ defmodule Solve.UnsubscribeTest do
     state = :sys.get_state(app)
     assert state.subscribers == baseline.subscribers
     assert state.subscriber_monitors == baseline.subscriber_monitors
+    assert state.subscriber_targets == baseline.subscriber_targets
     assert state.pending_attachments == baseline.pending_attachments
     assert Map.keys(state.targets) |> Enum.sort() == Map.keys(baseline.targets) |> Enum.sort()
     assert Process.info(app, :monitors) |> elem(1) |> length() == map_size(baseline.targets)
@@ -630,52 +626,162 @@ defmodule Solve.UnsubscribeTest do
 
     app
   end
+end
 
-  defp worker do
-    start_supervised!(Supervisor.child_spec({Mailbox, []}, id: make_ref()))
-  end
+defmodule Solve.UnsubscribeControllerTimeoutTest do
+  use ExUnit.Case, async: true
+  import Solve.UnsubscribeFixture
+  alias Solve.{Controller, Message, Update}
 
-  # The marker and all preceding updates originate from the same publisher.
-  defp barrier(publisher, worker) do
-    caller = self()
-    tag = make_ref()
+  test "controller timeout removes interest and an idempotent retry confirms queued detach" do
+    app = app()
+    source = Solve.controller_pid(app, :source)
+    worker = worker()
+    Solve.subscribe(app, :source, worker)
 
-    :sys.replace_state(publisher, fn state ->
-      send(worker, {:barrier, caller, tag})
-      state
+    suspended(source, fn ->
+      assert {:error, :timeout} = Solve.unsubscribe(app, :source, worker)
+      refute Map.has_key?(:sys.get_state(app).subscribers, :source)
+      assert Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, worker)
+      assert {:error, :timeout} = Solve.unsubscribe(app, :source, worker)
     end)
 
-    assert_receive {^tag, messages}, 1_000
-    messages
+    assert :ok = Solve.unsubscribe(app, :source, worker)
+    assert Solve.controller_pid(app, :source) == source
+    refute Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, worker)
+    assert :sys.get_state(app).pending_attachments == %{}
   end
 
-  defp set(app, target, value) do
-    pid = Solve.controller_pid(app, target)
-    Controller.dispatch(pid, :set, value)
-    assert %Update{exposed_state: %{value: ^value}} = Controller.subscribe_snapshot(pid, app)
+  test "queued detach cannot overtake resubscribe to the same controller" do
+    app = app()
+    source = Solve.controller_pid(app, :source)
+    worker = worker()
+    Solve.subscribe(app, :source, worker)
+
+    suspended(source, fn ->
+      assert {:error, :timeout} = Solve.unsubscribe(app, :source, worker)
+      assert %{value: 1} = Solve.subscribe(app, :source, worker)
+    end)
+
+    # Repeat subscribe to acknowledge the queued requests and consume the retry chain.
+    Solve.subscribe(app, :source, worker)
+    barrier(source, worker)
+    set(app, :source, 9)
+    assert [%Message{payload: %Update{exposed_state: %{value: 9}}}] = barrier(source, worker)
+    assert :sys.get_state(app).pending_attachments == %{}
+  end
+
+  test "indirect callback cycles time out and unwind without restarting controllers" do
+    app = app()
+    a = Solve.controller_pid(app, :source)
+    b = Solve.controller_pid(app, :other)
+    worker = worker()
+    Solve.subscribe(app, :other, worker)
+    caller = self()
+
+    Controller.dispatch(a, :run, fn ->
+      send(caller, {:a_waiting, self()})
+
+      receive do
+        :begin_unsubscribe ->
+          send(caller, {:cycle_unsubscribe, Solve.unsubscribe(app, :other, worker)})
+      end
+    end)
+
+    assert_receive {:a_waiting, ^a}
+
+    Controller.dispatch(b, :run, fn ->
+      send(caller, {:b_waiting, self()})
+      GenServer.call(a, :barrier)
+      send(caller, :cycle_finished)
+    end)
+
+    assert_receive {:b_waiting, ^b}
+    send(a, :begin_unsubscribe)
+    assert_receive {:cycle_unsubscribe, {:error, :timeout}}, 2_000
+    assert_receive :cycle_finished, 1_000
+    assert :ok = Solve.unsubscribe(app, :other, worker)
+    assert Solve.controller_pid(app, :source) == a
+    assert Solve.controller_pid(app, :other) == b
+  end
+end
+
+defmodule Solve.UnsubscribeRetryTest do
+  use ExUnit.Case, async: true
+  import Solve.UnsubscribeFixture
+
+  # Receipt only enqueues work. Wait for the drain turn too, so checking the
+  # token immediately after send cannot pass before the stale retry runs.
+  defp replay(app, worker, generation, token, attempt) do
+    send(app, {:retry_attachment, :source, worker, generation, token, attempt})
+    eventually(fn -> :queue.is_empty(:sys.get_state(app).retry_queue) end)
+  end
+
+  test "retry tokens prevent old work from acting on a new pending chain" do
+    app = app()
+    source = Solve.controller_pid(app, :source)
+    worker = worker()
+    key = {:source, worker}
+
+    suspended(source, fn ->
+      Solve.subscribe(app, :source, worker)
+      {generation, old_token} = :sys.get_state(app).pending_attachments[key]
+      assert {:error, :timeout} = Solve.unsubscribe(app, :source, worker)
+      refute Map.has_key?(:sys.get_state(app).pending_attachments, key)
+      replay(app, worker, generation, old_token, 1)
+      assert :sys.get_state(app).pending_attachments == %{}
+      Solve.subscribe(app, :source, worker)
+      {^generation, new_token} = :sys.get_state(app).pending_attachments[key]
+      assert new_token != old_token
+      replay(app, worker, generation, old_token, 3)
+      assert :sys.get_state(app).pending_attachments[key] == {generation, new_token}
+    end)
+
+    Solve.subscribe(app, :source, worker)
+    assert :sys.get_state(app).pending_attachments == %{}
+  end
+
+  test "subscriber death clears pending work and stale retries cannot reattach it" do
+    app = app()
+    source = Solve.controller_pid(app, :source)
+    worker = worker()
+
+    suspended(source, fn ->
+      Solve.subscribe(app, :source, worker)
+      {generation, token} = :sys.get_state(app).pending_attachments[{:source, worker}]
+      GenServer.stop(worker)
+      eventually(fn -> :sys.get_state(app).pending_attachments == %{} end)
+      replay(app, worker, generation, token, 1)
+      assert :sys.get_state(app).subscribers == %{}
+      assert :sys.get_state(app).subscriber_monitors == %{}
+    end)
 
     eventually(fn ->
-      :sys.get_state(app).targets[target].snapshot.exposed_state == %{value: value}
+      not Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, worker)
     end)
   end
+end
 
-  defp suspended(pid, fun) do
-    :sys.suspend(pid)
+defmodule Solve.UnsubscribeAppTimeoutTest do
+  use ExUnit.Case, async: true
+  import Solve.UnsubscribeFixture
 
-    try do
-      fun.()
-    after
-      :sys.resume(pid)
-    end
-  end
+  test "outer app timeout does not confirm logical removal or cancel the request" do
+    app = app()
+    worker = worker()
+    source = Solve.controller_pid(app, :source)
+    Solve.subscribe(app, :source, worker)
 
-  defp eventually(fun, attempts \\ 100)
-  defp eventually(fun, 0), do: assert(fun.())
+    suspended(app, fn ->
+      assert {:timeout, {GenServer, :call, [^app, {:unsubscribe, :source, ^worker}, 5_000]}} =
+               catch_exit(Solve.unsubscribe(app, :source, worker))
 
-  defp eventually(fun, attempts) do
-    if not fun.() do
-      Process.sleep(10)
-      eventually(fun, attempts - 1)
-    end
+      assert MapSet.member?(:sys.get_state(app).subscribers.source, worker)
+      assert Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, worker)
+    end)
+
+    Solve.controller_pid(app, :source)
+    refute Map.has_key?(:sys.get_state(app).subscribers, :source)
+    refute Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, worker)
   end
 end

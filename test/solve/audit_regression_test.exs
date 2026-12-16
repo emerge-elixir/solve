@@ -42,6 +42,36 @@ defmodule Solve.AuditRegressionTest do
     end
   end
 
+  defmodule Diamond do
+    use Solve
+    @impl true
+    def controllers do
+      [
+        controller!(name: :root, module: Value, params: %{value: 0}),
+        controller!(
+          name: :left,
+          module: Value,
+          dependencies: [:root],
+          params: & &1.dependencies.root
+        ),
+        controller!(
+          name: :right,
+          module: Value,
+          dependencies: [:root],
+          params: & &1.dependencies.root
+        ),
+        controller!(
+          name: :join,
+          module: Value,
+          dependencies: [:left, :right],
+          params: fn %{dependencies: %{left: left, right: right}} ->
+            %{value: left.value + right.value}
+          end
+        )
+      ]
+    end
+  end
+
   defmodule Items do
     use Solve
     @impl true
@@ -109,6 +139,31 @@ defmodule Solve.AuditRegressionTest do
   setup do
     Process.flag(:trap_exit, true)
     :ok
+  end
+
+  test "a diamond join exposes both eager replacements in order" do
+    app = start_app(Diamond)
+    initial = Solve.subscribe_snapshot(app, :join)
+    assert initial.exposed_state == %{value: 0}
+    set_and_wait(Solve.controller_pid(app, :root), 1)
+
+    # The first branch changes the sum to 1; visiting the second changes it
+    # again. Skipping the first loses a lifecycle event; skipping the second
+    # leaves the join stale.
+    [intermediate, final] =
+      for expected <- [1, 2] do
+        assert_receive %Solve.Message{
+          payload: %Solve.Update{app: ^app, controller_name: :join} = update
+        }
+
+        assert update.exposed_state == %{value: expected}
+        update
+      end
+
+    assert initial.version < intermediate.version and intermediate.version < final.version
+    assert initial.pid != intermediate.pid and intermediate.pid != final.pid
+    assert Solve.controller_pid(app, :join) == final.pid
+    assert Solve.subscribe(app, :join) == %{value: 2}
   end
 
   test "queued updates from replaced controllers cannot regress the graph" do

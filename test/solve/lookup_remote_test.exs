@@ -79,6 +79,7 @@ defmodule Solve.LookupRemoteTest do
   test "app-only restart automatically rerenders equal values with new event routes" do
     {peer, host} = peer()
     first = boot(peer)
+    assert host in Node.list(:connected)
     address = {:lookup_recovery_app, host}
     view = view(address, [:source, :other])
     [old, _] = run(view, fn -> Enum.map([:source, :other], &Lookup.solve(address, &1)) end)
@@ -266,7 +267,8 @@ defmodule Solve.LookupRemoteTest do
     assert {:exit, {{:badrpc, :nodedown}, _}} =
              run(view, fn -> Lookup.solve(address, :source) end)
 
-    {peer, ^host} = peer(short)
+    # The watcher must establish the distribution connection itself.
+    {peer, ^host} = start_peer(short)
     app = boot(peer)
     assert_receive {:render, ^view, %{^app => _}, [%{value: 1}]}, 3_000
   end
@@ -339,7 +341,7 @@ defmodule Solve.LookupRemoteTest do
     :peer.stop(first_peer)
     assert_receive {:solve_lookup_down, _, :process, ^first, :noconnection} = down, 2_000
     Lookup.handle_message(down)
-    {second_peer, ^host} = peer(short)
+    {second_peer, ^host} = start_peer(short)
     second = boot(second_peer)
     refute second == first
     assert_receive {:render, ^view, %{^second => _}, [%{value: 1}]}, 3_000
@@ -363,7 +365,26 @@ defmodule Solve.LookupRemoteTest do
 
   defp peer(name \\ :peer.random_name()) do
     distribution()
-    start_peer(name)
+    {peer, host} = start_peer(name)
+    # :peer.call uses standard I/O, so successful setup does not imply that
+    # the distribution channel used by the first Lookup RPC is ready.
+    await_distribution(host, System.monotonic_time(:millisecond) + 2_000)
+    {peer, host}
+  end
+
+  defp await_distribution(host, deadline) do
+    case Node.ping(host) do
+      :pong ->
+        :ok
+
+      :pang ->
+        if System.monotonic_time(:millisecond) >= deadline do
+          flunk("distribution from #{node()} to #{host} did not become ready")
+        end
+
+        Process.sleep(20)
+        await_distribution(host, deadline)
+    end
   end
 
   defp distribution do

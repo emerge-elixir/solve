@@ -11,7 +11,8 @@ defmodule Solve.Lookup.Transport do
     end
   end
 
-  def deadline(timeout), do: System.monotonic_time(:millisecond) + timeout
+  def deadline(timeout, started_at \\ System.monotonic_time(:millisecond)),
+    do: started_at + timeout
 
   def remaining!(deadline) do
     case deadline - System.monotonic_time(:millisecond) do
@@ -51,8 +52,8 @@ defmodule Solve.Lookup.Transport do
     if alive?, do: pid, else: missing!(app)
   end
 
-  defp named!(_app, pid) when is_pid(pid), do: pid
-  defp named!(app, _), do: missing!(app)
+  def named!(_app, pid) when is_pid(pid), do: pid
+  def named!(app, _), do: missing!(app)
   defp missing!(app), do: exit({:noproc, {Solve.Lookup, :resolve_app, [app]}})
 
   defp rpc!(host, module, function, args, deadline) do

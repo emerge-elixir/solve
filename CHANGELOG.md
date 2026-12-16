@@ -1,5 +1,27 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+- Controller self-subscriptions now return `{:error, :reentrant_subscribe}` without registering interest or scheduling retries. This includes `Solve.Lookup.solve/2`.
+- Skip unchanged collection filters for running singletons with literal params. Reuse collection snapshots when `collect/1` leaves the running children and their order unchanged.
+- Avoid duplicate startup dependency messages while still forwarding newer snapshots received during live subscription handshakes.
+- Index registrations by subscriber so unsubscribe and process death no longer scan unrelated targets or subscription refs.
+- Reuse Lookup collection event maps for unchanged routes and index connected address ownership to avoid scanning all addresses on each update.
+- Resolve local Lookup names once per read, including cache misses, within the shared acquisition timeout.
+- Reuse reverse edges during graph compilation and restrict cycle diagnostics to unresolved nodes.
+- Resolve declared events with one generated arity lookup and build only the arguments used by the handler.
+- Limit collection inspection to the requested value prefix and validate reorder permutations in one pass.
+- Isolate runtime benchmarks and measure collection delivery, dependent convergence, and Lookup installation separately.
+- Run PID-only timeout tests in parallel while retaining real public call timeouts.
+
+### Fixed
+- Limit each controller start or replacement to three retries even when slow failures outlast the five-second restart window.
+- Reuse the same dependency subscription on attachment retries so a late request cannot leave duplicate update streams.
+- Share a one-second wait budget across optional reconciliation handshakes and yield between retry targets.
+- Stop Lookup from retaining dead PID interests after a named app restarts, while preserving explicit PID reads and live name rebinding.
+- Probe ready Lookup addresses in FIFO order and preserve retry timing when the set of requested targets changes.
+
 ## [0.3.3] - 2026-11-06
 
 ### Added

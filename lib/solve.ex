@@ -6,8 +6,9 @@ defmodule Solve do
   The implicit `dispatch/2` and `dispatch/3` variants use controller callback context.
 
   Apps own a temporary-child supervisor. `start_link/1` accepts `:name`, `:params`,
-  and a positive `:controller_start_timeout` in milliseconds (default 5,000).
-  Controller shutdown is bounded to 1,000 ms.
+  and a positive `:controller_start_timeout` in milliseconds (default 5,000)
+  per initialization attempt. Each controller start or replacement gets at
+  most three retries. Controller shutdown is bounded to 1,000 ms.
 
   `use Solve` defines an overridable `child_spec/1` for supervision. It starts the
   app as a permanent worker with ID `{__MODULE__, name}`, where `name` defaults
@@ -80,8 +81,11 @@ defmodule Solve do
 
   If a live controller's subscription handshake times out, returns its last accepted
   cached snapshot and schedules bounded attachment retries without restarting it.
+  Returns `{:error, :reentrant_subscribe}` without registering interest if the
+  target controller is the caller or the requested subscriber.
   """
-  @spec subscribe(GenServer.server(), controller_target(), pid()) :: term()
+  @spec subscribe(GenServer.server(), controller_target(), pid()) ::
+          map() | nil | {:error, :reentrant_subscribe}
   def subscribe(app, controller_name, subscriber \\ self())
 
   def subscribe(app, controller_name, subscriber) when is_pid(subscriber) do

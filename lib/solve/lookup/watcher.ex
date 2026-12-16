@@ -33,7 +33,15 @@ defmodule Solve.Lookup.Watcher do
   def init(owner) do
     Process.flag(:trap_exit, true)
     :net_kernel.monitor_nodes(true)
-    {:ok, %{owner: owner, monitor: Process.monitor(owner), entries: %{}, probe: nil}}
+
+    {:ok,
+     %{
+       owner: owner,
+       monitor: Process.monitor(owner),
+       entries: %{},
+       ready: :queue.new(),
+       probe: nil
+     }}
   end
 
   @impl true
@@ -80,7 +88,8 @@ defmodule Solve.Lookup.Watcher do
         entries =
           Map.put(state.entries, app, %{entry | timer: nil, timer_token: nil, phase: :ready})
 
-        {:noreply, launch(%{state | entries: entries})}
+        ready = :queue.in({app, token}, state.ready)
+        {:noreply, launch(%{state | entries: entries, ready: ready})}
 
       _ ->
         {:noreply, state}
@@ -161,9 +170,17 @@ defmodule Solve.Lookup.Watcher do
   end
 
   defp launch(%{probe: nil} = state) do
-    case Enum.find(state.entries, fn {_, entry} -> entry.phase == :ready end) do
-      nil -> state
-      {app, entry} -> launch_probe(state, app, entry)
+    case :queue.out(state.ready) do
+      {:empty, _} ->
+        state
+
+      {{:value, {app, token}}, ready} ->
+        state = %{state | ready: ready}
+
+        case state.entries[app] do
+          %{token: ^token, phase: :ready} = entry -> launch_probe(state, app, entry)
+          _ -> launch(state)
+        end
     end
   end
 
@@ -232,7 +249,12 @@ defmodule Solve.Lookup.Watcher do
       unless same_token?(entry, wanted[app]), do: cancel_timer(entry.timer)
     end)
 
-    state
+    # Bound the queue even when a long-running probe blocks dequeue while
+    # other addresses are repeatedly canceled and reacquired.
+    ready =
+      :queue.filter(fn {app, token} -> match?(%{token: ^token}, wanted[app]) end, state.ready)
+
+    %{state | ready: ready}
   end
 
   defp same_token?(%{token: token}, %{token: token}), do: true

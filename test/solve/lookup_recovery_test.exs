@@ -18,6 +18,13 @@ defmodule Solve.LookupRecoveryTest do
     end
   end
 
+  defmodule CountingRegistry do
+    def whereis_name(key) do
+      Process.put({key, :calls}, Process.get({key, :calls}, 0) + 1)
+      Process.get(key, :undefined)
+    end
+  end
+
   defmodule SlowRegistry do
     def whereis_name(pid) do
       Process.sleep(30)
@@ -128,6 +135,7 @@ defmodule Solve.LookupRecoveryTest do
     assert_receive {:snapshot, :source, ^view}, 1_000
     eventually(fn -> match?({:reconnecting, _}, run(view, fn -> Lookup.status(name) end)) end)
     assert run(view, fn -> Map.keys(cache().apps[replacement].refs) end) == [:other]
+    refute run(view, fn -> Recovery.visible?(replacement, :other) end)
 
     send(
       view,
@@ -145,6 +153,7 @@ defmodule Solve.LookupRecoveryTest do
     GenServer.cast(replacement, :open)
     assert_receive {:rendered, ^view, %{^replacement => _}, [1, 3]}, 1_000
     assert run(view, fn -> Lookup.status(name) end) == {:connected, replacement}
+    assert run(view, fn -> Recovery.visible?(replacement, :other) end)
   end
 
   test "canceling a pending target completes the rest without resurrecting it" do
@@ -216,6 +225,64 @@ defmodule Solve.LookupRecoveryTest do
     assert Enum.sort(refs) == [:other, :source]
   end
 
+  test "changing offline targets preserves discovery and restores only current interests" do
+    Application.put_env(:solve, :lookup_recovery, initial_delay: 10_000, jitter: 0)
+    name = :lookup_pending_changes
+    assert catch_exit(Lookup.solve(name, :source))
+    {watcher, _} = Recovery.state().watcher
+    timer = :sys.get_state(watcher).entries[name].timer
+    assert catch_exit(Lookup.solve(name, :other))
+    assert :sys.get_state(watcher).entries[name].timer == timer
+    assert :ok = Lookup.unsubscribe(name, :source)
+    assert :sys.get_state(watcher).entries[name].timer == timer
+
+    app = App.boot(name)
+    on_exit(fn -> stop(app) end)
+    fire_retry(watcher, name)
+    assert_receive {:solve_lookup, :recover, {^watcher, ^name, _, ^app}} = recover, 1_000
+    assert catch_exit(Lookup.solve(name, :off))
+    assert :ok = Lookup.unsubscribe(name, :other)
+    assert %{^app => %{refs: [:off]}} = Lookup.handle_message(recover)
+    assert :sys.get_state(app).subscribers == %{off: MapSet.new([self()])}
+    assert :ok = Lookup.unsubscribe(name, :off)
+    assert Recovery.state().watcher == nil
+  end
+
+  test "a failed probe cannot jump ahead of addresses already waiting to run" do
+    {:ok, watcher} = Watcher.start(self())
+    on_exit(fn -> stop(watcher) end)
+    config = %{Watcher.config!() | initial: 10_000, max: 10_000, timeout: 2_000}
+    addresses = for key <- 1..3, do: {:via, Gate, {self(), key}}
+
+    entries =
+      Map.new(addresses, fn app ->
+        {app, %{token: make_ref(), config: config, delay: config.initial, probe_address: app}}
+      end)
+
+    Watcher.sync(watcher, entries)
+    for app <- addresses, do: fire_retry(watcher, app)
+
+    for expected <- [1, 2, 3, 1, 2, 3] do
+      assert_receive {:probe, key, probe}, 1_000
+      assert key == expected
+      app = Enum.at(addresses, key - 1)
+      send(probe, {:resolve, :undefined})
+      assert_receive {:solve_lookup, :failed, {^watcher, ^app, _, _, _}}, 1_000
+      fire_retry(watcher, app)
+    end
+
+    # Keep probe 1 blocked. Cancel 2 and replace 3's discovery generation.
+    assert_receive {:probe, 1, active}, 1_000
+    [first, _, third] = addresses
+    wanted = Map.take(entries, [first, third])
+    Watcher.sync(watcher, put_in(wanted, [third, :token], make_ref()))
+    assert :queue.is_empty(:sys.get_state(watcher).ready)
+    fire_retry(watcher, third)
+    assert :sys.get_state(watcher).probe.pid == active
+    send(active, {:resolve, :undefined})
+    assert_receive {:probe, 3, _}, 1_000
+  end
+
   test "a killed watcher restarts with new tokens and ignores its stale results" do
     name = :lookup_watcher_crash
     assert catch_exit(Lookup.solve(name, :source))
@@ -283,6 +350,58 @@ defmodule Solve.LookupRecoveryTest do
     assert_receive {:DOWN, ^pm, :process, ^probe, :killed}, 1_000
   end
 
+  test "each local read resolves once, including misses, live rebinds and missing names" do
+    first = App.boot(nil)
+    second = App.boot(nil)
+    on_exit(fn -> stop(first) end)
+    on_exit(fn -> stop(second) end)
+    key = make_ref()
+    name = {:via, CountingRegistry, key}
+    Process.put(key, first)
+
+    assert Lookup.solve(name, :source).value == 1
+    assert Process.get({key, :calls}) == 1
+    Application.put_env(:solve, :lookup_timeout, :invalid)
+    assert Lookup.solve(name, :source).value == 1
+    assert Process.get({key, :calls}) == 2
+    Application.put_env(:solve, :lookup_timeout, 60)
+    assert Lookup.solve(name, :other).value == 2
+    assert Process.get({key, :calls}) == 3
+
+    Process.put(key, second)
+    assert Lookup.solve(name, :source).value == 1
+    assert Process.get({key, :calls}) == 4
+    assert Lookup.status(name) == {:connected, second}
+    assert Lookup.status(first) == {:connected, first}
+
+    Process.delete(key)
+    assert {:noproc, {Lookup, :resolve_app, [^name]}} = catch_exit(Lookup.solve(name, :off))
+    assert Process.get({key, :calls}) == 5
+    assert {:reconnecting, {:noproc, _}} = Lookup.status(name)
+    assert :ok = Lookup.unsubscribe(name, :source)
+    assert :ok = Lookup.unsubscribe(name, :off)
+  end
+
+  test "resolution of a cached local name counts against a new target's deadline" do
+    app = App.boot(nil)
+    on_exit(fn -> stop(app) end)
+    name = {:via, SlowRegistry, app}
+    assert Lookup.solve(name, :source).value == 1
+    :sys.suspend(app)
+
+    try do
+      assert {:timeout, {GenServer, :call, [^app, _, remaining]}} =
+               catch_exit(Lookup.solve(name, :other))
+
+      assert remaining <= 30
+    after
+      :sys.resume(app)
+    end
+
+    assert :ok = Lookup.unsubscribe(name, :other)
+    assert :ok = Lookup.unsubscribe(name, :source)
+  end
+
   test "cold name resolution and snapshot share a deadline" do
     app = App.boot(nil)
     on_exit(fn -> stop(app) end)
@@ -333,6 +452,95 @@ defmodule Solve.LookupRecoveryTest do
     assert :sys.get_state(watcher).entries[app].delay == 8_000
   end
 
+  for retire <- [:down, :cleanup] do
+    test "named reads before old #{retire} do not retain dead PID interests" do
+      baseline = Process.info(self(), :monitors)
+      name = :lookup_read_before_down
+      on_exit(fn -> stop(name) end)
+      first = App.boot(name)
+      assert Lookup.solve(name, :source).value == 1
+
+      last =
+        Enum.reduce(1..20, first, fn _, old ->
+          GenServer.stop(old)
+          replacement = App.boot(name)
+          assert Lookup.solve(name, :source).value == 1
+          assert Lookup.status(old) == :unknown
+
+          case unquote(retire) do
+            :down ->
+              assert_receive {:solve_lookup_down, _, :process, ^old, _} = down
+              Lookup.handle_message(down)
+
+            :cleanup ->
+              Lookup.cleanup()
+          end
+
+          assert Map.keys(cache().apps) == [replacement]
+          assert Map.keys(Recovery.bindings()) == [name]
+          replacement
+        end)
+
+      assert :ok = Lookup.unsubscribe(name, :source)
+      GenServer.stop(last)
+      assert Recovery.bindings() == %{}
+      assert cache() == %{apps: %{}, aliases: %{}}
+      assert Process.info(self(), :monitors) == baseline
+    end
+  end
+
+  test "old PID death drops only inherited targets, not explicit reads or other aliases" do
+    name = :lookup_live_rebind
+    alias_address = {name, node()}
+    first = App.boot(name)
+    Lookup.solve(alias_address, :source)
+    Lookup.solve(first, :other)
+    for target <- [:source, :other, :off], do: Lookup.solve(name, target)
+    Process.unregister(name)
+    replacement = App.boot(name)
+    on_exit(fn -> stop(replacement) end)
+    assert Lookup.solve(name, :source).value == 1
+    assert Lookup.status(first) == {:connected, first}
+    assert Recovery.get_binding(first).targets == %{source: :item, other: :item, off: :item}
+    # The first explicit read of an inherited inactive ref is a cache hit.
+    assert Lookup.solve(first, :off) == nil
+
+    GenServer.stop(first)
+    assert_receive {:solve_lookup_down, _, :process, ^first, _} = down
+    Lookup.handle_message(down)
+    assert Lookup.status(first) == {:unavailable, :normal}
+    assert Recovery.get_binding(first).targets == %{other: :item, off: :item}
+    assert Lookup.status(alias_address) == {:reconnecting, :normal}
+    assert Lookup.status(name) == {:connected, replacement}
+    for target <- [:source, :other, :off], do: refute(Recovery.visible?(first, target))
+    assert Recovery.visible?(replacement, :source)
+    refute Recovery.visible?(replacement, :other)
+    assert :ok = Lookup.unsubscribe(alias_address, :source)
+    assert :ok = Lookup.unsubscribe(first, :off)
+    assert :ok = Lookup.unsubscribe(first, :other)
+    assert :ok = Lookup.unsubscribe(name, :source)
+    assert Recovery.bindings() == %{}
+  end
+
+  test "inherited PID interest survives disconnection until a probe confirms death" do
+    name = :lookup_rebound_disconnect
+    first = App.boot(name)
+    Lookup.solve(name, :source)
+    monitor = cache().apps[first].monitor
+    Process.unregister(name)
+    replacement = App.boot(name)
+    on_exit(fn -> stop(replacement) end)
+    Lookup.solve(name, :source)
+    GenServer.stop(first)
+    Lookup.handle_message({:solve_lookup_down, monitor, :process, first, :noconnection})
+    assert Lookup.status(first) == {:reconnecting, :noconnection}
+    assert_receive {:solve_lookup, :failed, {_, ^first, _, _, _}} = failure, 1_000
+    Lookup.handle_message(failure)
+    assert Lookup.status(first) == :unknown
+    assert Recovery.state().watcher == nil
+    assert Lookup.status(name) == {:connected, replacement}
+  end
+
   test "repeated app recovery and cancellation release all intent, monitors and registrations" do
     baseline = Process.info(self(), :monitors)
     name = :lookup_recovery_churn
@@ -361,6 +569,7 @@ defmodule Solve.LookupRecoveryTest do
     name = :lookup_independent_bindings
     app = start_supervised!({PartialApp, owner: self(), name: name})
     assert Lookup.solve(app, :other).value == 2
+    assert Lookup.solve(name, :other).value == 2
     assert catch_exit(Lookup.solve(name, :source))
     assert {:reconnecting, _} = Lookup.status(name)
     assert Lookup.status(app) == {:connected, app}
@@ -379,6 +588,12 @@ defmodule Solve.LookupRecoveryTest do
     assert Lookup.solve(app, :other).value == 3
     Lookup.unsubscribe(name, :source)
     Lookup.unsubscribe(app, :other)
+  end
+
+  defp fire_retry(watcher, app) do
+    entry = :sys.get_state(watcher).entries[app]
+    assert is_integer(Process.cancel_timer(entry.timer))
+    send(watcher, {:retry, app, entry.token, entry.timer_token})
   end
 
   defp view(module, app, targets) do

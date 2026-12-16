@@ -16,7 +16,13 @@ defmodule Solve.Collection do
   @spec empty() :: t(any())
   def empty, do: %__MODULE__{ids: [], items: %{}}
 
-  @doc "Builds an ordered collection, rejecting duplicate IDs."
+  @doc """
+  Builds an ordered collection from `{id, item}` pairs, rejecting duplicate IDs.
+
+  Prefer `new/1` for bulk construction. Repeatedly appending new IDs with `put/3`
+  copies the existing ID list on every insertion. Unlike `put/3`, `new/1` raises
+  on duplicate IDs rather than replacing earlier items.
+  """
   @spec new(Enumerable.t()) :: t(any())
   def new(entries) do
     {ids, items} =
@@ -41,6 +47,7 @@ defmodule Solve.Collection do
     Enum.map(ids, fn id -> {id, Map.fetch!(items, id)} end)
   end
 
+  @doc "Replaces an item without reordering or appends a new ID. Use `new/1` for bulk builds."
   @spec put(t(item), id(), item) :: t(item) when item: var
   def put(%__MODULE__{} = collection, id, item) do
     ids = if Map.has_key?(collection.items, id), do: collection.ids, else: collection.ids ++ [id]
@@ -63,13 +70,25 @@ defmodule Solve.Collection do
   @doc "Reorders existing items. Raises ArgumentError unless IDs are a unique permutation of the keys."
   @spec reorder(t(item), [id()]) :: t(item) when item: var
   def reorder(%__MODULE__{} = collection, ids) when is_list(ids) do
-    if length(ids) != map_size(collection.items) or
-         MapSet.new(ids) != MapSet.new(Map.keys(collection.items)) do
+    unless permutation?(ids, collection.items) do
       raise ArgumentError, "reorder IDs must be a unique permutation of the collection keys"
     end
 
     %__MODULE__{collection | ids: ids}
   end
+
+  # Removing an ID from the remaining keys rejects duplicates on their second
+  # occurrence, even if the corresponding item was nil.
+  defp permutation?([], remaining), do: map_size(remaining) == 0
+
+  defp permutation?([id | rest], remaining) do
+    case :maps.take(id, remaining) do
+      :error -> false
+      {_item, next} -> permutation?(rest, next)
+    end
+  end
+
+  defp permutation?(_, _), do: false
 
   defimpl Enumerable do
     def reduce(%Solve.Collection{ids: ids, items: items}, acc, fun),
@@ -105,9 +124,31 @@ defmodule Solve.Collection do
     def inspect(collection, opts) do
       concat([
         "#Solve.Collection<",
-        to_doc(Solve.Collection.to_list(collection), opts),
+        to_doc(entries(collection, opts.limit), opts),
         ">"
       ])
+    end
+
+    defp entries(collection, :infinity), do: Solve.Collection.to_list(collection)
+
+    defp entries(collection, limit) do
+      {prefix, rest} = Enum.split(collection.ids, max(limit, 0))
+      pairs = Solve.Collection.to_list(%{collection | ids: prefix})
+
+      case rest do
+        [] -> pairs
+        _ -> pairs ++ [truncation_marker(pairs, rest)]
+      end
+    end
+
+    # List inspection uses one extra element to emit the ellipsis. It checks
+    # every key for keyword syntax, so an unseen non-atom can affect the prefix.
+    # Only inspect trailing IDs when the visible pairs could be a keyword list.
+    defp truncation_marker(pairs, rest) do
+      if Inspect.List.keyword?(pairs) and
+           Enum.all?(rest, fn id -> Inspect.List.keyword?([{id, nil}]) end),
+         do: {:more, nil},
+         else: {0, nil}
     end
   end
 end

@@ -121,6 +121,19 @@ defmodule Solve.DependencyGraphTest do
     assert MapSet.new(Enum.drop(cycle, -1)) == MapSet.new([:a, :b])
   end
 
+  test "cycle diagnostics exclude tails and follow declared edge direction" do
+    specs = [
+      controller!(name: :a, module: AController, dependencies: [:b]),
+      controller!(name: :b, module: BController, dependencies: [:root, :c]),
+      controller!(name: :c, module: CController, dependencies: [:d]),
+      controller!(name: :d, module: LeafController, dependencies: [:b]),
+      controller!(name: :root, module: RootController)
+    ]
+
+    assert {:error, {:cycle, path}} = DependencyGraph.compile(specs)
+    assert path in [[:b, :c, :d, :b], [:c, :d, :b, :c], [:d, :b, :c, :d]]
+  end
+
   test "compile/1 builds edges from source names for collection bindings" do
     specs = [
       controller!(name: :board, module: RootController),

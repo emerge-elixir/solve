@@ -161,6 +161,7 @@ defmodule Solve.Controller do
   require Logger
   alias Solve.Collection
   alias Solve.DependencyUpdate
+  alias Solve.SubscriberIndex
   alias Solve.Update
 
   @genserver_start_options [:name, :timeout, :debug, :spawn_opt, :hibernate_after]
@@ -234,6 +235,21 @@ defmodule Solve.Controller do
       def init(opts), do: Solve.Controller.__init__(__MODULE__, opts)
 
       @impl GenServer
+      def handle_call({op, subscriber}, _from, server_state)
+          when op in [:subscribe, :subscribe_snapshot] and subscriber == self() do
+        {:reply, {:error, :reentrant_subscribe}, server_state}
+      end
+
+      def handle_call({op, subscriber, _}, _from, server_state)
+          when op in [:subscribe_with, :subscribe_dependency] and subscriber == self() do
+        {:reply, {:error, :reentrant_subscribe}, server_state}
+      end
+
+      def handle_call({:subscribe_dependency, {subscriber, _ref}, _}, _from, server_state)
+          when subscriber == self() do
+        {:reply, {:error, :reentrant_subscribe}, server_state}
+      end
+
       def handle_call({:subscribe, subscriber}, _from, server_state) do
         Solve.Controller.__handle_subscribe__(subscriber, server_state)
       end
@@ -293,7 +309,6 @@ defmodule Solve.Controller do
 
   defmacro __before_compile__(env) do
     events = Module.get_attribute(env.module, :solve_controller_events) || []
-    definitions = Module.definitions_in(env.module)
 
     handle_info_arities =
       env.module
@@ -302,39 +317,21 @@ defmodule Solve.Controller do
       |> Enum.uniq()
       |> Enum.sort()
 
-    event_arities =
-      Map.new(events, fn event ->
-        arities =
-          definitions
-          |> Enum.reduce([], fn
-            {^event, arity}, acc -> [arity | acc]
-            _, acc -> acc
-          end)
-          |> Enum.sort()
-
-        {event, arities}
-      end)
-
-    validate_event_arities!(event_arities, env)
+    event_arities = resolve_event_arities!(events, env)
     validate_handle_info_arities!(handle_info_arities, env)
-
-    resolved_event_arities = Enum.map(event_arities, fn {event, [arity]} -> {event, arity} end)
     handle_info_arity = List.first(handle_info_arities)
-
-    event_arity_defs =
-      for {event, arity} <- resolved_event_arities do
-        quote do
-          def __solve_event_arity__(unquote(event)), do: unquote(arity)
-        end
-      end
 
     quote do
       @solve_controller_handle_info_arity unquote(handle_info_arity)
 
-      unquote(event_arity_defs)
+      def __solve_event_arities__, do: unquote(Macro.escape(event_arities))
 
-      def __solve_event_arity__(event) when is_atom(event) do
-        raise KeyError, key: event, term: unquote(Macro.escape(Map.new(resolved_event_arities)))
+      if unquote(events == []) do
+        def __solve_event_arity__(event) when is_atom(event),
+          do: raise(KeyError, key: event, term: %{})
+      else
+        def __solve_event_arity__(event) when is_atom(event),
+          do: Map.fetch!(__solve_event_arities__(), event)
       end
 
       def __solve_handle_info_arity__, do: @solve_controller_handle_info_arity
@@ -352,6 +349,17 @@ defmodule Solve.Controller do
         end)
       end
     end
+  end
+
+  defp resolve_event_arities!([], _env), do: %{}
+
+  defp resolve_event_arities!(events, env) do
+    definitions =
+      env.module |> Module.definitions_in() |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+
+    arities = Map.new(events, fn event -> {event, Enum.sort(Map.get(definitions, event, []))} end)
+    validate_event_arities!(arities, env)
+    Map.new(arities, fn {event, [arity]} -> {event, arity} end)
   end
 
   defp validate_event_arities!(event_arities, env) do
@@ -463,12 +471,13 @@ defmodule Solve.Controller do
 
   @doc """
   Subscribes a process to controller updates and returns the current exposed state.
+  Returns `{:error, :reentrant_subscribe}` if the controller is the caller or subscriber.
   """
-  @spec subscribe(GenServer.server(), pid()) :: any()
+  @spec subscribe(GenServer.server(), pid()) :: map() | {:error, :reentrant_subscribe}
   def subscribe(controller, subscriber \\ self())
 
   def subscribe(controller, subscriber) when is_pid(subscriber) do
-    GenServer.call(controller, {:subscribe, subscriber})
+    subscription_call(controller, {:subscribe, subscriber})
   end
 
   def subscribe(_controller, subscriber) do
@@ -477,25 +486,35 @@ defmodule Solve.Controller do
 
   @doc false
   def subscribe_snapshot(controller, subscriber, timeout \\ 1_000) do
-    GenServer.call(controller, {:subscribe_snapshot, subscriber}, timeout)
+    subscription_call(controller, {:subscribe_snapshot, subscriber}, timeout)
   end
 
   @doc false
-  def subscribe_dependency(controller, subscriber, key) do
-    GenServer.call(controller, {:subscribe_dependency, subscriber, key}, 1_000)
+  # Runtime retries supply a stable ref. A bare PID requests a new stream.
+  @spec subscribe_dependency(GenServer.server(), pid() | {pid(), reference()}, atom(), timeout()) ::
+          {:ok, Update.t(), reference()} | :failed | {:error, :reentrant_subscribe}
+  def subscribe_dependency(controller, subscriber, key, timeout \\ 1_000) do
+    subscription_call(controller, {:subscribe_dependency, subscriber, key}, timeout)
   end
 
   @doc false
   @spec subscribe_with(GenServer.server(), pid(), dependency_encoder()) ::
-          {:ok, map(), reference()}
+          {:ok, map(), reference()} | {:error, :reentrant_subscribe}
   def subscribe_with(controller, subscriber, encoder)
       when is_pid(subscriber) and is_function(encoder, 1) do
-    GenServer.call(controller, {:subscribe_with, subscriber, encoder})
+    subscription_call(controller, {:subscribe_with, subscriber, encoder})
   end
 
   def subscribe_with(_controller, subscriber, _encoder) do
     raise ArgumentError,
           "subscribe_with/3 expects a pid subscriber and unary encoder, got: #{inspect(subscriber)}"
+  end
+
+  # A direct call to self (including by registered name) never reaches handle_call.
+  defp subscription_call(controller, request, timeout \\ 5_000) do
+    GenServer.call(controller, request, timeout)
+  catch
+    :exit, {:calling_self, {GenServer, :call, _}} -> {:error, :reentrant_subscribe}
   end
 
   @doc false
@@ -578,6 +597,7 @@ defmodule Solve.Controller do
          dependency_versions: Keyword.get(opts, :dependency_versions, %{}),
          deps_changed?: deps_changed?,
          subscribers: %{},
+         subscription_refs_by_pid: %{},
          subscriber_monitor_refs_by_pid: %{},
          external_subscription_refs_by_pid: %{}
        }}
@@ -597,10 +617,23 @@ defmodule Solve.Controller do
   end
 
   @doc false
-  def __handle_dependency_subscribe__(subscriber, key, server_state) do
-    ref = make_ref()
-    state = put_subscription(server_state, ref, subscriber, {:dependency, key})
-    {:reply, {:ok, __snapshot__(state), ref}, state}
+  def __handle_dependency_subscribe__(subscriber, key, server_state) when is_pid(subscriber) do
+    __handle_dependency_subscribe__({subscriber, make_ref()}, key, server_state)
+  end
+
+  def __handle_dependency_subscribe__({subscriber, ref}, key, server_state)
+      when is_pid(subscriber) and is_reference(ref) do
+    case Map.get(server_state.subscribers, ref) do
+      nil ->
+        state = put_subscription(server_state, ref, subscriber, {:dependency, key})
+        {:reply, {:ok, __snapshot__(state), ref}, state}
+
+      %{subscriber: ^subscriber, kind: {:dependency, ^key}} ->
+        {:reply, {:ok, __snapshot__(server_state), ref}, server_state}
+
+      _other_subscription ->
+        {:reply, :failed, server_state}
+    end
   end
 
   @doc false
@@ -673,23 +706,10 @@ defmodule Solve.Controller do
         payload,
         %{module: module, controller_name: controller_name, solve_app: solve_app} = server_state
       ) do
-    if declared_event?(module, event) do
-      event_arity = module.__solve_event_arity__(event)
-
+    if arity = Map.get(module.__solve_event_arities__(), event) do
       new_state =
         with_solve_app(solve_app, fn ->
-          apply(
-            module,
-            event,
-            event_args(
-              event_arity,
-              payload,
-              server_state.state,
-              server_state.dependencies,
-              server_state.callbacks,
-              server_state.params
-            )
-          )
+          apply(module, event, event_args(arity, payload, server_state))
         end)
 
       server_state = %{server_state | state: new_state}
@@ -794,18 +814,7 @@ defmodule Solve.Controller do
       when handle_info_arity in 3..5 do
     new_state =
       with_solve_app(solve_app, fn ->
-        apply(
-          module,
-          :handle_info,
-          event_args(
-            handle_info_arity,
-            message,
-            server_state.state,
-            server_state.dependencies,
-            server_state.callbacks,
-            server_state.params
-          )
-        )
+        apply(module, :handle_info, event_args(handle_info_arity, message, server_state))
       end)
 
     {:noreply, refresh_exposed_state(%{server_state | state: new_state})}
@@ -879,10 +888,15 @@ defmodule Solve.Controller do
 
   defp format_handle_info_callback(arity), do: "handle_info/#{arity}"
 
-  defp event_args(event_arity, payload, state, dependencies, callbacks, init_params) do
-    [payload, state, dependencies, callbacks, init_params]
-    |> Enum.take(event_arity)
-  end
+  defp event_args(1, payload, _server), do: [payload]
+  defp event_args(2, payload, server), do: [payload, server.state]
+  defp event_args(3, payload, server), do: [payload, server.state, server.dependencies]
+
+  defp event_args(4, payload, server),
+    do: [payload, server.state, server.dependencies, server.callbacks]
+
+  defp event_args(5, payload, server),
+    do: [payload, server.state, server.dependencies, server.callbacks, server.params]
 
   defp with_solve_app(solve_app, fun) when is_function(fun, 0) do
     missing_app = make_ref()
@@ -902,10 +916,6 @@ defmodule Solve.Controller do
 
   defp restore_solve_app(app, _missing_app) do
     Process.put(:solve_app, app)
-  end
-
-  defp declared_event?(module, event) do
-    event in module.__events__()
   end
 
   defp apply_versioned_dependency_update(%{deps_changed?: false} = server_state, update) do
@@ -978,14 +988,22 @@ defmodule Solve.Controller do
   end
 
   defp put_subscription(server_state, subscription_ref, subscriber, kind) do
-    monitor_ref =
-      Map.get_lazy(server_state.subscriber_monitor_refs_by_pid, subscriber, fn ->
-        Process.monitor(subscriber)
-      end)
+    {monitors, refs} =
+      SubscriberIndex.put(
+        server_state.subscriber_monitor_refs_by_pid,
+        server_state.subscription_refs_by_pid,
+        subscriber,
+        subscription_ref
+      )
 
-    server_state
-    |> put_in([:subscribers, subscription_ref], %{subscriber: subscriber, kind: kind})
-    |> put_in([:subscriber_monitor_refs_by_pid, subscriber], monitor_ref)
+    entry = %{subscriber: subscriber, kind: kind}
+
+    %{
+      server_state
+      | subscribers: Map.put(server_state.subscribers, subscription_ref, entry),
+        subscriber_monitor_refs_by_pid: monitors,
+        subscription_refs_by_pid: refs
+    }
   end
 
   defp delete_subscription(%{subscribers: subscribers} = server_state, subscription_ref) do
@@ -1003,43 +1021,39 @@ defmodule Solve.Controller do
               server_state.external_subscription_refs_by_pid
           end
 
-        monitor_refs =
-          retain_subscriber_monitor(
-            subscribers,
+        {monitors, refs} =
+          SubscriberIndex.delete(
+            server_state.subscriber_monitor_refs_by_pid,
+            server_state.subscription_refs_by_pid,
             subscriber,
-            server_state.subscriber_monitor_refs_by_pid
+            subscription_ref
           )
 
         %{
           server_state
           | subscribers: subscribers,
-            subscriber_monitor_refs_by_pid: monitor_refs,
+            subscriber_monitor_refs_by_pid: monitors,
+            subscription_refs_by_pid: refs,
             external_subscription_refs_by_pid: external_refs
         }
     end
   end
 
-  defp retain_subscriber_monitor(subscribers, subscriber, monitor_refs) do
-    if Enum.any?(subscribers, fn {_ref, entry} -> entry.subscriber == subscriber end) do
-      monitor_refs
-    else
-      {ref, remaining} = Map.pop(monitor_refs, subscriber)
-      if ref, do: Process.demonitor(ref, [:flush])
-      remaining
-    end
-  end
-
-  defp remove_subscriber(%{subscribers: subscribers} = server_state, subscriber) do
-    {monitor, monitors} = Map.pop(server_state.subscriber_monitor_refs_by_pid, subscriber)
-    if monitor, do: Process.demonitor(monitor, [:flush])
+  defp remove_subscriber(state, subscriber) do
+    {owned, monitors, refs} =
+      SubscriberIndex.pop_down(
+        state.subscriber_monitor_refs_by_pid,
+        state.subscription_refs_by_pid,
+        subscriber
+      )
 
     %{
-      server_state
-      | subscribers:
-          Map.reject(subscribers, fn {_ref, entry} -> entry.subscriber == subscriber end),
+      state
+      | subscribers: Map.drop(state.subscribers, owned),
         subscriber_monitor_refs_by_pid: monitors,
+        subscription_refs_by_pid: refs,
         external_subscription_refs_by_pid:
-          Map.delete(server_state.external_subscription_refs_by_pid, subscriber)
+          Map.delete(state.external_subscription_refs_by_pid, subscriber)
     }
   end
 
