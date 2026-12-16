@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1] - 2026-12-16
+
+### Fixed
+- Controllers now subscribe to responsive dependencies even when another dependency stalls. This prevents missed updates during startup.
+- When a dependency responds after all subscription retries have timed out, the controller now receives its current value without waiting for another change.
+- Malformed `:DOWN` messages no longer crash the Solve app.
+
 ## [0.4.0] - 2026-12-16
 
 ### Breaking changes
