@@ -591,9 +591,9 @@ processes, source monitors or scheduled lifecycle work. No new public API.
       Check all clauses, guards, arguments, handlers and expanded bodies.
       Keep the complete map on uncertainty. In particular, even a closure
       reading a single field can capture the map and affect notifications.
-- [x] Keep reloadable definitions on full delivery. Use the proof only for
-      embedded releases with a fixed graph lifetime or sticky modules. Do
-      not pin application code. Keep opaque singleton protocols unchanged.
+- [x] Initially limit the proof to embedded releases or sticky modules.
+      Do not pin application code. Keep opaque singleton protocols unchanged.
+      Section 13 replaces this initial code-loading restriction.
 - [x] Narrow the shared seed, versions, snapshot bindings and repair keys.
       Keep explicit empty first-hop lists and both full lifecycle contexts.
 - [x] Preserve singleton monitor ownership, refs and retry lifetimes without
@@ -606,7 +606,7 @@ Use the candidate scripts on both trees, MIX_ENV=prod and four schedulers,
 Elixir 1.20.4 / OTP 29.1.1. Median of three alternating runs. Each sample
 reverses the layout, drains all children, checks order and PID retention,
 and sums child process memory after each of two forced collections. Under
-Mix the benchmark pins only its own fixtures to exercise the stable path.
+Mix the original benchmark pinned its own fixtures for this comparison.
 
     Ignored list input        After first GC, MiB     After second GC, MiB
     Children                    base     new            base     new
@@ -640,3 +640,67 @@ section 9. On each pair a separate Mix release booted in embedded mode,
 ran a 1024-child direct-delivery check with the coordinator paused and passed
 116 targeted tests. On OTP 29 ./ci-tests.sh all passed with zero Dialyzer
 errors, skipped checks or unnecessary skips.
+
+## 13. Mode-independent inference and live callback replacement
+
+Comparison base: e9477ca. Standard Nerves firmware can use interactive code
+loading in production. Conversely, embedded mode does not prevent explicit
+code replacement. Neither boot mode nor module stickiness is a proof.
+
+- [x] Apply the same conservative input analysis in both VM modes. Do not
+      pin fixtures in tests or benchmarks. Keep ambiguous imports and old
+      or missing metadata on the external, full-delivery path.
+- [x] Generate a local selector for each provable input contract. Invoke
+      the same code version that proved the key set, including when a load
+      interrupts an event or a batch of child starts. Do not store captures.
+- [x] When the contract changes, restore full delivery once per collection
+      per app instance. Fence requests and responses with the live PID,
+      generation and plan token. Preserve sibling PIDs and active aliases.
+      Queue user work in order, not internal subscription handshakes.
+- [x] Save one shared source reference per omitted source per spec. Restore
+      the previous view silently. Let ordinary value and version checks
+      deliver changed aliases in order. Never synthesize a hook invocation
+      or publish an intermediate exposure just because code changed.
+- [x] Test compatible replacements, events, info handlers, hooks, exposure,
+      mid-start loads, stale messages, opaque sources, late confirmations,
+      direct reads and child restarts. Keep graph and server protocol changes
+      outside the callback reload contract. See ARCHITECTURE.md.
+
+Three alternating runs with the updated bench/lifecycle.exs on both trees,
+MIX_ENV=prod ERL_FLAGS='+S 4:4', Elixir 1.20.4 / OTP 29.1.1. Both trees ran
+in interactive mode. Median aggregate memory of children ignoring the list:
+
+    Ignored list input        After first GC, MiB     After second GC, MiB
+    Children                    base     new            base     new
+    128                         1.10    0.36            1.70    0.36
+    512                        27.00    1.46           16.89    1.46
+    1024                      139.62    2.91           54.00    2.91
+
+At 1024 children the sample catalog fell from 5126 to zero flat words. All
+1025 source monitors remained. The real-reader control kept 5126 words and
+54 MiB after the second GC on both trees. These are child heaps and process
+overhead, not application RSS. Heap size classes can change after each GC.
+
+For the same reversal, source reductions fell from 99406 to 15337, while
+coordinator work increased from 20904 to 21732. At 128 children coordinator
+work increased from 2812 to 3960. Checking the proof and keeping the last
+sources is not free. With the app paused, 16 independent children processed
+2048 equal-value events each and a final changing event. Median reductions
+per equal-value event at 1024 rows rose from 42 to 43.
+
+With 256 dynamic singleton consumers, bench/graph.exs measured 10826 vs
+10827 app reductions/event. Timing varied widely across runs. No general
+throughput claim. The binding control still performed 128 snapshot checks
+and no singleton checks with 128 children and 32 unrelated sources. All 21
+runtime cases retained zero coordinator calls for 100 warm reads.
+
+The 39 callback forms classified identically on the three local pairs from
+section 9. All 16 compatibility cases and both closure comparisons matched
+the full-delivery reference. The 500-operation deterministic oracle matched
+under Mix and in real interactive and embedded releases on every pair. Each
+of the six release boots checked 1024 non-sticky children with a suspended
+app and passed 130 focused tests. No physical Nerves device was involved.
+
+All 321 tests and strict quality checks passed on OTP 27, 28 and 29. On OTP
+29, ./ci-tests.sh all passed with zero Dialyzer errors or skips. ExDoc and
+five repeated runs of the 23 input delivery and reload tests passed.

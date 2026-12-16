@@ -48,14 +48,11 @@ defmodule LifecycleBench.App do
 end
 
 defmodule LifecycleBench do
-  alias LifecycleBench.{App, Reader, Source}
+  alias LifecycleBench.App
   alias Solve.Controller
 
   def run do
-    # Mix runs interactive code. Pin only these benchmark fixtures to exercise
-    # the same plan as a normally booted embedded release.
-    mods = Enum.reject([Source, Reader], &:code.is_sticky/1)
-    for mod <- mods, do: true = :code.stick_mod(mod)
+    IO.inspect(:code.get_mode(), label: "code loading mode")
 
     try do
       for size <- [128, 512, 1_024], shape <- [:scalar, :list], mode <- [:live, :ignored] do
@@ -63,7 +60,6 @@ defmodule LifecycleBench do
       end
     after
       :persistent_term.erase(App)
-      for mod <- mods, do: :code.unstick_mod(mod)
     end
   end
 
@@ -121,12 +117,40 @@ defmodule LifecycleBench do
         shape: shape,
         child_mib_after_gc: memory,
         catalog_words_per_child: words,
+        child_reductions_per_event: if(mode == :ignored, do: event_work(app, rows)),
         source_reductions: source_work,
         app_reductions: app_work,
         source_monitors: monitors
       }
     after
       GenServer.stop(app)
+    end
+  end
+
+  # Measure local dispatch separately from layout changes. Equal values
+  # avoid publication. A final changing event proves each mailbox made
+  # progress without the coordinator; it is outside the reduction sample.
+  defp event_work(app, rows) do
+    batch = 2_048
+    :sys.suspend(app)
+
+    try do
+      work =
+        for row <- Enum.take(rows, 16) do
+          Task.async(fn ->
+            before = info(row, :reductions)
+            for _ <- 1..batch, do: Controller.dispatch(row, :set, true)
+            :sys.statistics(row, :get)
+            reductions = info(row, :reductions) - before
+            Controller.dispatch(row, :set, :done)
+            %{value: :done} = Controller.subscribe(row)
+            reductions
+          end)
+        end
+
+      div(Enum.sum(Task.await_many(work)), length(work) * batch)
+    after
+      :sys.resume(app)
     end
   end
 
