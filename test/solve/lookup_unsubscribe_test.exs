@@ -1,10 +1,7 @@
-defmodule Solve.LookupUnsubscribeTest do
-  use ExUnit.Case, async: false
-
-  alias Solve.Controller
-  alias Solve.Lookup
-  alias Solve.Message
-  alias Solve.Update
+defmodule Solve.LookupUnsubscribeFixture do
+  import ExUnit.Assertions
+  import ExUnit.Callbacks
+  alias Solve.{Controller, Lookup, Message, Update}
 
   defmodule Value do
     use Solve.Controller, events: [:set, :run]
@@ -53,6 +50,80 @@ defmodule Solve.LookupUnsubscribeTest do
       {:ok, %{state | callbacks: state.callbacks + 1}}
     end
   end
+
+  def app, do: start_supervised!({App, name: nil})
+
+  def worker(module \\ Auto) do
+    start_supervised!(Supervisor.child_spec({module, self()}, id: make_ref()))
+  end
+
+  def run(worker, fun), do: GenServer.call(worker, {:run, fun}, 10_000)
+  def cache, do: Process.get({Lookup, :cache}, %{apps: %{}, aliases: %{}})
+  def assert_empty_cache, do: assert(cache() == %{apps: %{}, aliases: %{}})
+
+  def barrier(publisher, worker) when publisher == worker, do: run(worker, fn -> :ok end)
+
+  def barrier(publisher, worker) do
+    :sys.replace_state(publisher, fn state ->
+      run(worker, fn -> :ok end)
+      state
+    end)
+  end
+
+  def set(app, target, value) do
+    source = Solve.controller_pid(app, target)
+    Controller.dispatch(source, :set, value)
+    assert %Update{exposed_state: %{value: ^value}} = Controller.subscribe_snapshot(source, app)
+
+    eventually(fn ->
+      :sys.get_state(app).targets[target].snapshot.exposed_state == %{value: value}
+    end)
+  end
+
+  def take_update(app, target) do
+    assert_receive %Message{type: :update, payload: %Update{app: ^app, controller_name: ^target}} =
+                     message,
+                   1_000
+
+    message
+  end
+
+  def suspended(pid, fun) do
+    :sys.suspend(pid)
+
+    try do
+      fun.()
+    after
+      if Process.alive?(pid), do: :sys.resume(pid)
+    end
+  end
+
+  def no_calls(app, fun) do
+    :sys.statistics(app, true)
+    fun.()
+    {:ok, statistics} = :sys.statistics(app, :get)
+    assert statistics[:messages_in] == 0
+    assert statistics[:messages_out] == 0
+    :sys.statistics(app, false)
+  end
+
+  def eventually(fun, attempts \\ 100)
+  def eventually(fun, 0), do: assert(fun.())
+
+  def eventually(fun, attempts) do
+    if not fun.() do
+      Process.sleep(10)
+      eventually(fun, attempts - 1)
+    end
+  end
+end
+
+defmodule Solve.LookupUnsubscribeTest do
+  use ExUnit.Case, async: false
+
+  import Solve.LookupUnsubscribeFixture, except: [app: 0]
+  alias Solve.{Controller, Lookup, Message, Update}
+  alias Solve.LookupUnsubscribeFixture.{App, Auto}
 
   defmodule Manual do
     use GenServer
@@ -354,91 +425,6 @@ defmodule Solve.LookupUnsubscribeTest do
       barrier(worker, worker)
       eventually(fn -> run(worker, &cache/0) == %{apps: %{}, aliases: %{}} end)
     end
-  end
-
-  test "nested timeout clears the ref without pretending a later local no-op confirms detachment" do
-    app = app()
-    source = Solve.controller_pid(app, :source)
-    Lookup.solve(app, :source)
-    Lookup.solve(app, :other)
-    monitor = cache().apps[app].monitor
-
-    suspended(source, fn ->
-      assert {:error, :timeout} = Lookup.unsubscribe(app, :source)
-      refute Map.has_key?(cache().apps[app].refs, :source)
-      assert cache().apps[app].monitor == monitor
-      assert Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, self())
-      refute Map.has_key?(:sys.get_state(app).subscribers, :source)
-      no_calls(app, fn -> assert :ok = Lookup.unsubscribe(app, :source) end)
-    end)
-
-    assert :ok = Solve.unsubscribe(app, :source)
-    refute Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, self())
-  end
-
-  test "resubscribe after a nested timeout survives the queued detach" do
-    app = app()
-    source = Solve.controller_pid(app, :source)
-    Lookup.solve(app, :source)
-    old_monitor = cache().apps[app].monitor
-
-    suspended(source, fn ->
-      assert {:error, :timeout} = Lookup.unsubscribe(app, :source)
-      assert_empty_cache()
-      assert Lookup.solve(app, :source).value == 1
-      refute cache().apps[app].monitor == old_monitor
-    end)
-
-    # Acknowledge the app's attachment chain before publishing another value.
-    Solve.subscribe_snapshot(app, :source)
-    set(app, :source, 7)
-    assert Lookup.handle_message(take_update(app, :source)) != %{}
-    assert Lookup.solve(app, :source).value == 7
-    assert Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, self())
-  end
-
-  test "outer timeout clears local interest, preserves the exit and orders later reacquisition" do
-    app = app()
-    source = Solve.controller_pid(app, :source)
-    worker = worker()
-    owner = self()
-    run(worker, fn -> Lookup.solve(app, :source) end)
-
-    task =
-      suspended(app, fn ->
-        assert {:timeout, {GenServer, :call, [^app, {:unsubscribe, :source, ^worker}, 5_000]}} =
-                 run(worker, fn -> catch_exit(Lookup.unsubscribe(app, :source)) end)
-
-        assert run(worker, &cache/0) == %{apps: %{}, aliases: %{}}
-        assert MapSet.member?(:sys.get_state(app).subscribers.source, worker)
-
-        task =
-          Task.async(fn ->
-            run(worker, fn ->
-              send(owner, :reacquiring)
-              Lookup.solve(app, :source)
-            end)
-          end)
-
-        assert_receive :reacquiring
-
-        eventually(fn ->
-          {:messages, messages} = Process.info(app, :messages)
-
-          Enum.any?(
-            messages,
-            &match?({:"$gen_call", _, {:snapshot, :source, ^worker}}, &1)
-          )
-        end)
-
-        task
-      end)
-
-    assert %{value: 1} = Task.await(task)
-    assert Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, worker)
-    set(app, :source, 8)
-    barrier(source, worker)
-    assert run(worker, fn -> Lookup.solve(app, :source).value end) == 8
   end
 
   test "a controller cannot acquire itself through Lookup, even with an existing app ref" do
@@ -757,41 +743,6 @@ defmodule Solve.LookupUnsubscribeTest do
     :exit, _ -> :ok
   end
 
-  defp worker(module \\ Auto) do
-    start_supervised!(Supervisor.child_spec({module, self()}, id: make_ref()))
-  end
-
-  defp run(worker, fun), do: GenServer.call(worker, {:run, fun}, 10_000)
-  defp cache, do: Process.get({Lookup, :cache}, %{apps: %{}, aliases: %{}})
-  defp assert_empty_cache, do: assert(cache() == %{apps: %{}, aliases: %{}})
-
-  defp barrier(publisher, worker) when publisher == worker, do: run(worker, fn -> :ok end)
-
-  defp barrier(publisher, worker) do
-    :sys.replace_state(publisher, fn state ->
-      run(worker, fn -> :ok end)
-      state
-    end)
-  end
-
-  defp set(app, target, value) do
-    source = Solve.controller_pid(app, target)
-    Controller.dispatch(source, :set, value)
-    assert %Update{exposed_state: %{value: ^value}} = Controller.subscribe_snapshot(source, app)
-
-    eventually(fn ->
-      :sys.get_state(app).targets[target].snapshot.exposed_state == %{value: value}
-    end)
-  end
-
-  defp take_update(app, target) do
-    assert_receive %Message{type: :update, payload: %Update{app: ^app, controller_name: ^target}} =
-                     message,
-                   1_000
-
-    message
-  end
-
   defp consume_updates do
     receive do
       %Message{} = message ->
@@ -805,33 +756,101 @@ defmodule Solve.LookupUnsubscribeTest do
       0 -> :ok
     end
   end
+end
 
-  defp suspended(pid, fun) do
-    :sys.suspend(pid)
+defmodule Solve.LookupUnsubscribeControllerTimeoutTest do
+  use ExUnit.Case, async: true
+  import Solve.LookupUnsubscribeFixture
+  alias Solve.Lookup
 
-    try do
-      fun.()
-    after
-      if Process.alive?(pid), do: :sys.resume(pid)
-    end
+  test "nested timeout clears the ref without pretending a later local no-op confirms detachment" do
+    app = app()
+    source = Solve.controller_pid(app, :source)
+    Lookup.solve(app, :source)
+    Lookup.solve(app, :other)
+    monitor = cache().apps[app].monitor
+
+    suspended(source, fn ->
+      assert {:error, :timeout} = Lookup.unsubscribe(app, :source)
+      refute Map.has_key?(cache().apps[app].refs, :source)
+      assert cache().apps[app].monitor == monitor
+      assert Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, self())
+      refute Map.has_key?(:sys.get_state(app).subscribers, :source)
+      no_calls(app, fn -> assert :ok = Lookup.unsubscribe(app, :source) end)
+    end)
+
+    assert :ok = Solve.unsubscribe(app, :source)
+    refute Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, self())
   end
 
-  defp no_calls(app, fun) do
-    :sys.statistics(app, true)
-    fun.()
-    {:ok, statistics} = :sys.statistics(app, :get)
-    assert statistics[:messages_in] == 0
-    assert statistics[:messages_out] == 0
-    :sys.statistics(app, false)
+  test "resubscribe after a nested timeout survives the queued detach" do
+    app = app()
+    source = Solve.controller_pid(app, :source)
+    Lookup.solve(app, :source)
+    old_monitor = cache().apps[app].monitor
+
+    suspended(source, fn ->
+      assert {:error, :timeout} = Lookup.unsubscribe(app, :source)
+      assert_empty_cache()
+      assert Lookup.solve(app, :source).value == 1
+      refute cache().apps[app].monitor == old_monitor
+    end)
+
+    # Acknowledge the app's attachment chain before publishing another value.
+    Solve.subscribe_snapshot(app, :source)
+    set(app, :source, 7)
+    assert Lookup.handle_message(take_update(app, :source)) != %{}
+    assert Lookup.solve(app, :source).value == 7
+    assert Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, self())
   end
+end
 
-  defp eventually(fun, attempts \\ 100)
-  defp eventually(fun, 0), do: assert(fun.())
+defmodule Solve.LookupUnsubscribeAppTimeoutTest do
+  use ExUnit.Case, async: true
+  import Solve.LookupUnsubscribeFixture
+  alias Solve.Lookup
 
-  defp eventually(fun, attempts) do
-    if not fun.() do
-      Process.sleep(10)
-      eventually(fun, attempts - 1)
-    end
+  test "outer timeout clears local interest, preserves the exit and orders later reacquisition" do
+    app = app()
+    source = Solve.controller_pid(app, :source)
+    worker = worker()
+    owner = self()
+    run(worker, fn -> Lookup.solve(app, :source) end)
+
+    task =
+      suspended(app, fn ->
+        assert {:timeout, {GenServer, :call, [^app, {:unsubscribe, :source, ^worker}, 5_000]}} =
+                 run(worker, fn -> catch_exit(Lookup.unsubscribe(app, :source)) end)
+
+        assert run(worker, &cache/0) == %{apps: %{}, aliases: %{}}
+        assert MapSet.member?(:sys.get_state(app).subscribers.source, worker)
+
+        task =
+          Task.async(fn ->
+            run(worker, fn ->
+              send(owner, :reacquiring)
+              Lookup.solve(app, :source)
+            end)
+          end)
+
+        assert_receive :reacquiring
+
+        eventually(fn ->
+          {:messages, messages} = Process.info(app, :messages)
+
+          Enum.any?(
+            messages,
+            &match?({:"$gen_call", _, {:snapshot, :source, ^worker}}, &1)
+          )
+        end)
+
+        task
+      end)
+
+    assert %{value: 1} = Task.await(task)
+    assert Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, worker)
+    set(app, :source, 8)
+    barrier(source, worker)
+    assert run(worker, fn -> Lookup.solve(app, :source).value end) == 8
   end
 end
