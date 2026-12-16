@@ -507,12 +507,14 @@ defmodule Solve.Lookup do
     app = context_app!(app)
     Recovery.request(app, target, kind)
 
-    case cached_ref(app, target, kind) do
+    resolution = cached_pid(app)
+
+    case cached_ref(app, resolution, target, kind) do
       {:warm, ref} ->
         ref
 
       nil ->
-        acquire(app, target, kind)
+        acquire(app, target, kind, resolution)
 
       ref ->
         record_binding(app, ref, Recovery.config_for(ref.app))
@@ -522,21 +524,29 @@ defmodule Solve.Lookup do
 
   defp cached_pid(app) do
     cond do
-      is_pid(app) -> app
-      Transport.remote_name?(app) -> cache().aliases[app]
-      not Map.has_key?(cache().aliases, app) -> nil
-      true -> GenServer.whereis(app)
+      is_pid(app) ->
+        {app, :resolve_on_miss}
+
+      Transport.remote_name?(app) ->
+        {cache().aliases[app], :resolve_on_miss}
+
+      not Map.has_key?(cache().aliases, app) ->
+        {nil, :resolve_on_miss}
+
+      true ->
+        # A local alias must follow live rebinding. Start the clock here but
+        # defer timeout configuration and validation until a cache miss.
+        started_at = System.monotonic_time(:millisecond)
+        {GenServer.whereis(app), started_at}
     end
   end
 
-  defp cached_ref(app, target, kind) do
-    pid = cached_pid(app)
+  defp cached_ref(_app, {nil, _}, _target, _kind), do: nil
+
+  defp cached_ref(app, {pid, _}, target, kind) do
     ref = lookup_ref(pid, target)
 
     cond do
-      pid == nil ->
-        nil
-
       locally_dead?(pid) ->
         retire_app(pid, :noproc)
         Recovery.pending!(app)
@@ -569,10 +579,9 @@ defmodule Solve.Lookup do
     Recovery.pending!(app)
   end
 
-  defp acquire(app, target, kind) do
+  defp acquire(app, target, kind, resolution) do
     config = Watcher.config!()
-    deadline = Transport.deadline(config.timeout)
-    pid = acquire_pid(app, target, kind, config, deadline)
+    {pid, deadline} = acquire_pid(app, target, kind, config, resolution)
 
     cached = lookup_ref(pid, target)
 
@@ -595,8 +604,15 @@ defmodule Solve.Lookup do
     end
   end
 
-  defp acquire_pid(app, target, kind, config, deadline) do
-    Transport.resolve!(app, deadline)
+  defp acquire_pid(app, target, kind, config, resolution) do
+    case resolution do
+      {_, :resolve_on_miss} ->
+        deadline = Transport.deadline(config.timeout)
+        {Transport.resolve!(app, deadline), deadline}
+
+      {pid, started_at} ->
+        {Transport.named!(app, pid), Transport.deadline(config.timeout, started_at)}
+    end
   catch
     :exit, reason ->
       Recovery.failed_acquisition(app, nil, target, kind, reason, config)

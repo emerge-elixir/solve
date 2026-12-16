@@ -300,6 +300,8 @@ named dispatch resolves the current name without changing lookup aliases; copied
 tuples and PID dispatch remain instance-bound. A send is not an admission or delivery receipt.
 
 Cold resolution and snapshot acquisition share `config :solve, lookup_timeout: 5_000`.
+A previously acquired local name is resolved once per read. If that read misses the target
+cache, acquisition reuses the result and charges the resolution time to the same budget.
 The budget must be a positive integer and is validated on acquisition, not cache hits. Explicit
 remote resolution uses a finite RPC timeout. Custom registry code and VM/distribution suspension
 are not hard real-time bounded by that budget. A failed snapshot may already have registered

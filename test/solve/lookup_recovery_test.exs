@@ -18,6 +18,13 @@ defmodule Solve.LookupRecoveryTest do
     end
   end
 
+  defmodule CountingRegistry do
+    def whereis_name(key) do
+      Process.put({key, :calls}, Process.get({key, :calls}, 0) + 1)
+      Process.get(key, :undefined)
+    end
+  end
+
   defmodule SlowRegistry do
     def whereis_name(pid) do
       Process.sleep(30)
@@ -341,6 +348,58 @@ defmodule Solve.LookupRecoveryTest do
     send(owner, :stop)
     assert_receive {:DOWN, ^wm, :process, ^watcher, :normal}, 1_000
     assert_receive {:DOWN, ^pm, :process, ^probe, :killed}, 1_000
+  end
+
+  test "each local read resolves once, including misses, live rebinds and missing names" do
+    first = App.boot(nil)
+    second = App.boot(nil)
+    on_exit(fn -> stop(first) end)
+    on_exit(fn -> stop(second) end)
+    key = make_ref()
+    name = {:via, CountingRegistry, key}
+    Process.put(key, first)
+
+    assert Lookup.solve(name, :source).value == 1
+    assert Process.get({key, :calls}) == 1
+    Application.put_env(:solve, :lookup_timeout, :invalid)
+    assert Lookup.solve(name, :source).value == 1
+    assert Process.get({key, :calls}) == 2
+    Application.put_env(:solve, :lookup_timeout, 60)
+    assert Lookup.solve(name, :other).value == 2
+    assert Process.get({key, :calls}) == 3
+
+    Process.put(key, second)
+    assert Lookup.solve(name, :source).value == 1
+    assert Process.get({key, :calls}) == 4
+    assert Lookup.status(name) == {:connected, second}
+    assert Lookup.status(first) == {:connected, first}
+
+    Process.delete(key)
+    assert {:noproc, {Lookup, :resolve_app, [^name]}} = catch_exit(Lookup.solve(name, :off))
+    assert Process.get({key, :calls}) == 5
+    assert {:reconnecting, {:noproc, _}} = Lookup.status(name)
+    assert :ok = Lookup.unsubscribe(name, :source)
+    assert :ok = Lookup.unsubscribe(name, :off)
+  end
+
+  test "resolution of a cached local name counts against a new target's deadline" do
+    app = App.boot(nil)
+    on_exit(fn -> stop(app) end)
+    name = {:via, SlowRegistry, app}
+    assert Lookup.solve(name, :source).value == 1
+    :sys.suspend(app)
+
+    try do
+      assert {:timeout, {GenServer, :call, [^app, _, remaining]}} =
+               catch_exit(Lookup.solve(name, :other))
+
+      assert remaining <= 30
+    after
+      :sys.resume(app)
+    end
+
+    assert :ok = Lookup.unsubscribe(name, :other)
+    assert :ok = Lookup.unsubscribe(name, :source)
   end
 
   test "cold name resolution and snapshot share a deadline" do
