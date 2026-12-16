@@ -306,9 +306,14 @@ are not hard real-time bounded by that budget. A failed snapshot may already hav
 raw interest on the server; no local ref is not proof of physical detachment.
 
 Snapshots contain value, kind, target/event PIDs and version coherently. Augmentation happens
-on installation/update, not on every read. Runtime updates require an existing acquired ref,
-canonical app PID, matching kind and a newer nonnegative generation/revision. Unsolicited,
-versionless and retired updates cannot create ownership.
+on installation/update, not on every read. Collection updates still carry a full snapshot.
+Lookup validates every row before replacing the cached value, reusing a row's `events_` map
+only for the same exact ID, event list and destination PID. Reordering alone does not change
+routes. A replacement with equal data but a different PID gets new event bindings.
+
+Runtime updates require an existing acquired ref, canonical app PID, matching kind and a newer
+nonnegative generation/revision. Unsolicited, versionless and retired updates cannot create
+ownership.
 
 ### Availability and automatic recovery
 

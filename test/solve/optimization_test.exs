@@ -219,6 +219,56 @@ defmodule Solve.OptimizationTest do
              end)
   end
 
+  test "Lookup reuses event maps on edits and reorders but replaces changed routes" do
+    entries = [{1, true}, {1.0, true}, {2, true}]
+    app = start_supervised!({Recollect, name: nil, params: entries})
+    catalog = Solve.controller_pid(app, :catalog)
+    original = Lookup.collection(app, :rows)
+    row = Solve.controller_pid(app, {:rows, 1})
+    Controller.dispatch(row, :set, 7)
+    edited = accept_rows(app, 0)
+    assert edited.items[1].value == 7
+    assert edited.items[1].events_ == original.items[1].events_
+
+    Controller.dispatch(catalog, :set, {1, Enum.reverse(entries)})
+    reordered = accept_rows(app, 0)
+    assert reordered.ids === [2, 1.0, 1]
+    assert reordered.items === edited.items
+
+    Controller.dispatch(catalog, :set, {2, [{2, true}, {1.0, :replacement}, {1, true}]})
+    replaced = accept_rows(app, 1)
+    refute replaced.items[1.0].events_ == original.items[1.0].events_
+    assert replaced.items[1] === edited.items[1]
+  end
+
+  test "Lookup checks event lists and validates every row before replacing the cache" do
+    app = start_supervised!({Recollect, name: nil, params: [{1, true}, {2, true}]})
+    Lookup.collection(app, :rows)
+    initial = Solve.subscribe_snapshot(app, :rows, self())
+    {generation, revision} = initial.version
+    changed = %{initial | events: [:set, :reset], version: {generation, revision + 1}}
+    assert %{^app => _} = Lookup.handle_message(Solve.Update.message(changed))
+    current = Lookup.collection(app, :rows)
+    assert current.items[1].events_.reset == {initial.routes[1], {:solve_event, :reset}}
+    assert Lookup.handle_message(Solve.Update.message(initial)) == %{}
+
+    invalid = put_in(changed.exposed_state.items[2], %{events_: %{}})
+    next = %{invalid | version: {generation, revision + 2}}
+
+    assert_raise ArgumentError, ~r/reserves :events_/, fn ->
+      Lookup.handle_message(Solve.Update.message(next))
+    end
+
+    assert Lookup.collection(app, :rows) === current
+
+    missing = %{changed | version: next.version, routes: Map.delete(changed.routes, 1)}
+    assert %{^app => _} = Lookup.handle_message(Solve.Update.message(missing))
+    assert Lookup.collection(app, :rows).items[1].events_ == %{}
+    empty = %{changed | version: {generation, revision + 3}, events: []}
+    assert %{^app => _} = Lookup.handle_message(Solve.Update.message(empty))
+    assert Lookup.collection(app, :rows).items[2].events_ == %{}
+  end
+
   test "accepted item updates do not enumerate or rewrite address bindings" do
     name = __MODULE__.Aliases
     app = start_supervised!({Recollect, name: name, params: [{1, true}, {1.0, true}]})
@@ -579,6 +629,25 @@ defmodule Solve.OptimizationTest do
 
     assert Map.delete(after_update.exposed_state.items, 1) ===
              Map.delete(before.exposed_state.items, 1)
+  end
+
+  defp accept_rows(app, builds) do
+    assert_receive %Solve.Message{payload: %{app: ^app, controller_name: :rows} = update} =
+                     message,
+                   1_000
+
+    assert {%{^app => %{collections: [:rows]}}, [^builds]} =
+             counts([{Lookup, :direct_events, 2}], fn -> Lookup.handle_message(message) end)
+
+    installed = Lookup.collection(app, :rows)
+    assert installed.ids === update.exposed_state.ids
+
+    for {id, item} <- update.exposed_state.items do
+      events = Map.new(update.events, &{&1, {update.routes[id], {:solve_event, &1}}})
+      assert installed.items[id] === Map.put(item, :events_, events)
+    end
+
+    installed
   end
 
   defp attempts(app) do

@@ -25,7 +25,7 @@ defmodule Solve.Lookup do
     @moduledoc false
 
     @enforce_keys [:app, :controller_name, :kind]
-    defstruct [:app, :controller_name, :kind, :value, :version]
+    defstruct [:app, :controller_name, :kind, :value, :version, :events]
   end
 
   defmodule Updated do
@@ -461,7 +461,7 @@ defmodule Solve.Lookup do
 
   defp accept_update(update, current) do
     if current.kind == update.kind and Update.newer?(update.version, current.version) do
-      ref = %{current | value: augment_value(update), version: update.version}
+      ref = install_snapshot(current, update)
       Process.put(@cache_key, put_in(cache(), [:apps, ref.app, :refs, ref.controller_name], ref))
 
       updated =
@@ -675,15 +675,8 @@ defmodule Solve.Lookup do
   defp disconnect_reason(_), do: :noconnection
 
   defp put_ref(update) do
-    value = augment_value(update)
-
-    ref = %Ref{
-      app: update.app,
-      controller_name: update.controller_name,
-      kind: update.kind,
-      version: update.version,
-      value: value
-    }
+    ref = %Ref{app: update.app, controller_name: update.controller_name, kind: update.kind}
+    ref = install_snapshot(ref, update)
 
     cache = cache()
 
@@ -697,22 +690,51 @@ defmodule Solve.Lookup do
     ref
   end
 
+  defp install_snapshot(ref, update) do
+    events = if update.kind == :collection, do: update.events
+    %{ref | value: augment_value(update, ref), version: update.version, events: events}
+  end
+
   defp augment_value(
-         %Update{kind: :collection, exposed_state: %Solve.Collection{} = collection} = update
+         %Update{kind: :collection, exposed_state: %Solve.Collection{} = collection} = update,
+         previous
        ) do
+    routes = update.routes || %{}
+    events = update.events || []
+
+    cached =
+      case previous do
+        %Ref{events: ^events, value: %Solve.Collection{items: items}} -> items
+        _ -> %{}
+      end
+
     items =
-      Map.new(collection.items, fn {id, item} ->
-        pid = Map.get(update.routes || %{}, id)
-        {id, Map.put(validate_item!(item), @events_key, direct_events(pid, update.events))}
-      end)
+      :maps.map(
+        fn id, item ->
+          pid = Map.get(routes, id)
+          Map.put(validate_item!(item), @events_key, collection_events(cached, id, pid, events))
+        end,
+        collection.items
+      )
 
     %{collection | items: items}
   end
 
-  defp augment_value(%Update{exposed_state: nil}), do: nil
+  defp augment_value(%Update{exposed_state: nil}, _previous), do: nil
 
-  defp augment_value(%Update{exposed_state: value} = update) do
+  defp augment_value(%Update{exposed_state: value} = update, _previous) do
     Map.put(validate_item!(value), @events_key, direct_events(update.pid, update.events))
+  end
+
+  defp collection_events(_cached, _id, _pid, []), do: %{}
+
+  defp collection_events(cached, id, pid, [first | _] = events) do
+    # Every binding in a row routes to the same PID. Check one after matching
+    # the full event list, rather than retaining a second ID-to-PID map.
+    case cached do
+      %{^id => %{@events_key => %{^first => {^pid, _}} = bindings}} -> bindings
+      _ -> direct_events(pid, events)
+    end
   end
 
   defp direct_events(pid, events) when is_pid(pid) do
