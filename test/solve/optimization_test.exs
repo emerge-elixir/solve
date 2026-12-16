@@ -707,7 +707,7 @@ defmodule Solve.OptimizationTest do
     row = original.routes[1]
 
     collect = fn revision, entries ->
-      counts([{Solve.Runtime, :materialize_collection, 3}], fn ->
+      counts([{Solve.Runtime, :materialize_item, 3}], fn ->
         Controller.dispatch(catalog, :set, {revision, entries})
         :sys.get_state(catalog)
         :sys.get_state(app).sources.rows
@@ -721,7 +721,7 @@ defmodule Solve.OptimizationTest do
     assert state.callbacks == %{tag: :updated}
     assert state.dependencies.catalog.value === {2, callbacks}
 
-    assert {reordered, [1]} = collect.(3, [{1.0, true}, {1, true}])
+    assert {reordered, [0]} = collect.(3, [{1.0, true}, {1, true}])
     assert reordered.exposed_state.ids === [1.0, 1]
     assert reordered.routes === original.routes
     assert {replaced, [1]} = collect.(4, [{1.0, true}, {1, :new}])
@@ -731,6 +731,38 @@ defmodule Solve.OptimizationTest do
     assert {stopped, [1]} = collect.(5, [{1.0, false}, {1, :new}])
     assert stopped.exposed_state.ids === [1]
     assert stopped.routes == %{1 => replaced.routes[1]}
+  end
+
+  test "a mixed collection change touches only started, stopped and replaced rows" do
+    entries = for id <- 1..32, do: {id, true}
+    app = start_supervised!({Recollect, name: nil, params: entries})
+    catalog = Solve.controller_pid(app, :catalog)
+    before = Solve.subscribe_snapshot(app, :rows)
+    Controller.dispatch(before.routes[7], :set, 42)
+    :sys.get_state(before.routes[7])
+    assert_receive %Solve.Message{payload: %{controller_name: :rows, version: {0, 2}}}
+
+    # Remove 1, disable 2, replace 3 and start both false and 1.0, while
+    # reordering the survivors. The disabled nil entry never starts.
+    retained = Enum.reverse(Enum.drop(entries, 3))
+    changed = [{false, true}, {2, false}, {3, :new}, {nil, nil}, {1.0, true} | retained]
+
+    assert {snapshot, [5]} =
+             counts([{Solve.Runtime, :materialize_item, 3}], fn ->
+               Controller.dispatch(catalog, :set, {1, changed})
+               :sys.get_state(catalog)
+               :sys.get_state(app).sources.rows
+             end)
+
+    assert_receive %Solve.Message{payload: ^snapshot}
+    assert snapshot.version == {0, 3}
+    assert snapshot.exposed_state.ids === [false, 3, 1.0 | Enum.to_list(32..4//-1)]
+    refute before.routes[3] == snapshot.routes[3]
+    assert snapshot.exposed_state.items[7].value == 42
+    assert Map.drop(snapshot.routes, [3, false, 1.0]) === Map.drop(before.routes, [1, 2, 3])
+    ids = MapSet.new(snapshot.exposed_state.ids)
+    assert MapSet.new(Map.keys(snapshot.routes)) === ids
+    assert MapSet.new(Map.keys(snapshot.exposed_state.items)) === ids
   end
 
   test "duplicate IDs fail validation before starting any collection child" do
@@ -748,7 +780,7 @@ defmodule Solve.OptimizationTest do
     original = Solve.subscribe_snapshot(app, :rows, self())
 
     assert {_, [1]} =
-             counts([{Solve.Runtime, :materialize_collection, 3}], fn ->
+             counts([{Solve.Runtime, :materialize_item, 3}], fn ->
                Process.exit(original.routes[1], :kill)
                assert_receive %Solve.Message{payload: %{controller_name: :rows} = stopped}, 1_000
                assert stopped.exposed_state.ids === [1.0]
@@ -769,7 +801,7 @@ defmodule Solve.OptimizationTest do
     child = Solve.controller_pid(app, {:items, 1})
 
     assert {_, [0]} =
-             counts([{Solve.Runtime, :materialize_collection, 3}], fn ->
+             counts([{Solve.Runtime, :materialize_item, 3}], fn ->
                Controller.dispatch(child, :set, 1.0)
                :sys.get_state(child)
                :sys.get_state(app)

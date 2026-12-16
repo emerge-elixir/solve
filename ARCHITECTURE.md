@@ -223,11 +223,13 @@ ownership to another process. A backlog can delay a retry beyond its timer delay
 The app already observes each collection child for lifecycle decisions. An ordinary
 accepted child value revision replaces one item in the collection snapshot, retaining
 its order and routes. After validating all collected entries, the app still reconciles
-callbacks for every running child and bindings on full traversals. If no child
-started or stopped and the running IDs remain in the same order, it reuses the
-accepted snapshot. Otherwise it
-builds IDs, items and routes together. A crash removes the old item and route before
-restart. All dependency values are derived from the accepted source snapshot.
+callbacks for every running child and bindings on full traversals. Absent IDs
+are retired first. During reconciliation the app records which IDs start, stop
+or change identity. Only these IDs need changes to the items and routes maps;
+a pure reorder builds just the new running ID list. If neither identity nor
+order changes, the app reuses the accepted snapshot without publishing. A crash
+removes the old item and route before restart. All dependency values come from
+the accepted source snapshot.
 New targets start with full values and versions. Filters, membership, reorder,
 route changes and uncertain sender bases use full versioned `:replace` messages.
 

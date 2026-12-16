@@ -367,8 +367,8 @@ defmodule Solve.Runtime do
 
       :collection ->
         with {:ok, entries, desired} <- collected_entries(spec, params, context),
-             {:ok, next} <- reconcile_items(spec, entries, desired, state, inputs) do
-          finish_collection(name, entries, state, next)
+             {:ok, next, changes} <- reconcile_items(spec, entries, desired, state, inputs) do
+          finish_collection(name, entries, changes, next)
         else
           {:error, reason} -> {:stop, reason, state}
           stop -> stop
@@ -395,44 +395,55 @@ defmodule Solve.Runtime do
   defp dependency_context(spec, state),
     do: %{dependencies: dependency_values(spec, state), app_params: state.app_params}
 
-  defp finish_collection(name, entries, state, next) do
-    # Starts and stops advance the generation. Retained children can only
-    # change their accepted value on a later update in the app mailbox.
-    if next.generation == state.generation and
-         same_live_order?(entries, state.sources[name].exposed_state.ids) do
-      {:ok, false, next}
+  defp finish_collection(name, entries, changes, state) do
+    old = state.sources[name]
+
+    if changes == [] and same_live_order?(entries, old.exposed_state.ids) do
+      {:ok, false, state}
     else
-      {:ok, true, materialize_collection(name, entries, next)}
+      ids = for {id, params, _} <- entries, params not in [nil, false], do: id
+
+      {items, routes} =
+        Enum.reduce(changes, {old.exposed_state.items, old.routes}, fn id, acc ->
+          materialize_item({name, id}, state, acc)
+        end)
+
+      value = %Collection{ids: ids, items: items}
+      {:ok, true, publish_collection(old, value, routes, state)}
     end
   end
 
-  defp same_live_order?([{_, %{params: params}} | rest], ids) when params in [nil, false],
+  defp same_live_order?([{_, params, _} | rest], ids) when params in [nil, false],
     do: same_live_order?(rest, ids)
 
-  defp same_live_order?([{id, _} | rest], [id | ids]), do: same_live_order?(rest, ids)
+  defp same_live_order?([{id, _, _} | rest], [id | ids]), do: same_live_order?(rest, ids)
   defp same_live_order?([], []), do: true
   defp same_live_order?(_, _), do: false
 
   defp reconcile_items(spec, entries, desired, state, inputs) do
-    state =
-      Enum.reduce(snapshot(spec.name, state).exposed_state.ids, state, fn id, acc ->
-        if MapSet.member?(desired, id), do: acc, else: stop_target({spec.name, id}, acc)
+    {state, removed} =
+      Enum.reduce(state.sources[spec.name].exposed_state.ids, {state, []}, fn id, acc ->
+        if is_map_key(desired, id) do
+          acc
+        else
+          {current, removed} = acc
+          {stop_target({spec.name, id}, current), [id | removed]}
+        end
       end)
 
     # The coordinator's accepted source versions are fixed for the whole batch.
     seed = if entries != [], do: startup_seed(spec, state, inputs.dependencies)
     inputs = %{inputs | seed: seed}
 
-    Enum.reduce_while(entries, {:ok, state}, fn {id, opts}, {:ok, acc} ->
-      case reconcile_target(
-             {spec.name, id},
-             spec,
-             opts.params,
-             Map.merge(spec.callbacks, opts.callbacks),
-             acc,
-             inputs
-           ) do
-        {:ok, next} -> {:cont, {:ok, next}}
+    Enum.reduce_while(entries, {:ok, state, removed}, fn {id, params, callbacks},
+                                                         {:ok, acc, changes} ->
+      callbacks = Map.merge(spec.callbacks, callbacks)
+
+      # Starts, replacements and stops advance the generation. A retained
+      # child's accepted value can only change in a later mailbox turn.
+      case reconcile_target({spec.name, id}, spec, params, callbacks, acc, inputs) do
+        {:ok, next} when next.generation == acc.generation -> {:cont, {:ok, next, changes}}
+        {:ok, next} -> {:cont, {:ok, next, [id | changes]}}
         stop -> {:halt, stop}
       end
     end)
@@ -876,21 +887,14 @@ defmodule Solve.Runtime do
   defp reset_attachment_budget(%{attachment_wait_us: @attachment_wait_us} = state), do: state
   defp reset_attachment_budget(state), do: %{state | attachment_wait_us: @attachment_wait_us}
 
-  defp materialize_collection(source, entries, state) do
-    {ids, items, routes} =
-      Enum.reduce(entries, {[], %{}, %{}}, fn {id, _}, {ids, items, routes} = acc ->
-        case Map.get(state.targets, {source, id}) do
-          nil ->
-            acc
+  defp materialize_item({_, id} = target, state, {items, routes}) do
+    case Map.get(state.targets, target) do
+      nil ->
+        {Map.delete(items, id), Map.delete(routes, id)}
 
-          record ->
-            {[id | ids], Map.put(items, id, record.snapshot.exposed_state),
-             Map.put(routes, id, record.pid)}
-        end
-      end)
-
-    value = %Collection{ids: Enum.reverse(ids), items: items}
-    publish_collection(state.sources[source], value, routes, state)
+      record ->
+        {Map.put(items, id, record.snapshot.exposed_state), Map.put(routes, id, record.pid)}
+    end
   end
 
   defp publish_collection(old, value, routes, state) do
@@ -1183,7 +1187,7 @@ defmodule Solve.Runtime do
   defp schedule_pruning(state), do: state
 
   defp collected_entries(_spec, params, _context) when params in [nil, false],
-    do: {:ok, [], MapSet.new()}
+    do: {:ok, [], %{}}
 
   defp collected_entries(spec, _params, context) do
     normalize_entries(spec.name, spec.collect.(context))
@@ -1191,25 +1195,19 @@ defmodule Solve.Runtime do
     error -> {:error, {:collect_failed, spec.name, error}}
   end
 
-  defp normalize_entries(source, entries) when is_list(entries) do
-    Enum.reduce_while(entries, {:ok, [], MapSet.new()}, fn entry, {:ok, acc, seen} ->
-      with {:ok, id, opts} <- normalize_entry(source, entry),
-           :ok <- unique_id(source, id, seen) do
-        {:cont, {:ok, [{id, opts} | acc], MapSet.put(seen, id)}}
-      else
-        error -> {:halt, error}
-      end
-    end)
-    |> case do
-      {:ok, entries, seen} -> {:ok, Enum.reverse(entries), seen}
-      error -> error
-    end
-  end
+  defp normalize_entries(source, entries) when is_list(entries),
+    do: normalize_entries(source, entries, [], %{})
 
   defp normalize_entries(source, value), do: {:error, {:invalid_collect_result, source, value}}
 
-  defp unique_id(source, id, seen) do
-    if MapSet.member?(seen, id), do: {:error, {:duplicate_collected_id, source, id}}, else: :ok
+  defp normalize_entries(_source, [], acc, seen), do: {:ok, Enum.reverse(acc), seen}
+
+  defp normalize_entries(source, [entry | rest], acc, seen) do
+    with {:ok, {id, _, _} = row} <- normalize_entry(source, entry) do
+      if is_map_key(seen, id),
+        do: {:error, {:duplicate_collected_id, source, id}},
+        else: normalize_entries(source, rest, [row | acc], Map.put(seen, id, true))
+    end
   end
 
   defp normalize_entry(source, {id, opts}) when is_list(opts) do
@@ -1217,14 +1215,14 @@ defmodule Solve.Runtime do
       callbacks = Keyword.get(opts, :callbacks) || %{}
 
       if is_map(callbacks),
-        do: {:ok, id, %{params: Keyword.get(opts, :params, true), callbacks: callbacks}},
+        do: {:ok, {id, Keyword.get(opts, :params, true), callbacks}},
         else: {:error, {:invalid_callbacks, source, callbacks}}
     else
-      {:ok, id, %{params: opts, callbacks: %{}}}
+      {:ok, {id, opts, %{}}}
     end
   end
 
-  defp normalize_entry(_source, {id, params}), do: {:ok, id, %{params: params, callbacks: %{}}}
+  defp normalize_entry(_source, {id, params}), do: {:ok, {id, params, %{}}}
   defp normalize_entry(source, entry), do: {:error, {:invalid_collect_entry, source, entry}}
 
   defp terminate_child(supervisor, pid) do
