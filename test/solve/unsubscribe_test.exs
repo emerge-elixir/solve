@@ -410,6 +410,14 @@ defmodule Solve.UnsubscribeTest do
   test "self-subscription is rejected before registration for singleton and item targets" do
     app = app()
     set(app, :catalog, [{1, :row}])
+
+    # The catalog fence precedes the observer's independent publication.
+    # Drain that update before taking a snapshot of the entire runtime.
+    eventually(fn ->
+      observer = :sys.get_state(app).targets.item_observer
+      observer.snapshot.exposed_state.dependencies.items.ids == [1]
+    end)
+
     owner = self()
 
     for target <- [:source, {:items, 1}] do
