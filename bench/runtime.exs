@@ -62,10 +62,12 @@ defmodule SolveBench.Filtered do
       controller!(
         name: :sum1,
         module: SolveBench.Sum,
-        dependencies: [:tick, items: collection(:items, fn id, _ -> rem(id, 2) == 1 end)]
+        dependencies: [:tick, items: collection(:items, &visible?/2)]
       )
     ]
   end
+
+  defp visible?(id, row), do: rem(id, 2) == 1 and row.value >= 0
 end
 
 defmodule SolveBench.Structural do
@@ -109,11 +111,24 @@ defmodule SolveBench do
       IO.inspect({size, Enum.at(Enum.sort(samples), 2)}, label: "bulk build")
     end
 
-    for size <- [1_000, 2_000, 4_000], do: message_sizes(size)
+    for size <- [1_000, 2_000, 4_000] do
+      message_sizes(size, :unfiltered, SolveBench.App, 1)
+      message_sizes(size, :included, SolveBench.Filtered, 1)
+      message_sizes(size, :excluded, SolveBench.Filtered, 2)
+    end
+
     IO.puts("Runtime: 5 warmups, 31 samples. Pairs are {p50, p95}.")
 
     for size <- [1_000, 2_000, 4_000],
-        {mode, fanout} <- [edit: 1, edit: 4, filtered: 1, unrelated: 1, reorder: 1, churn: 1] do
+        {mode, fanout} <- [
+          edit: 1,
+          edit: 4,
+          filtered: 1,
+          crossing: 1,
+          unrelated: 1,
+          reorder: 1,
+          churn: 1
+        ] do
       Task.async(fn -> measure(%{mode: mode, size: size, fanout: fanout}) end)
       |> Task.await(60_000)
       |> IO.inspect(label: "runtime")
@@ -121,23 +136,24 @@ defmodule SolveBench do
   end
 
   # Keep mailbox inspection out of the timed runs. Neither measure is wire traffic.
-  defp message_sizes(size) do
-    {:ok, app} = SolveBench.App.start_link(name: nil, params: %{size: size, fanout: 1})
+  defp message_sizes(size, scenario, module, id) do
+    {:ok, app} = module.start_link(name: nil, params: %{size: size, fanout: 1})
     sink = Solve.controller_pid(app, :sum1)
-    row = Solve.controller_pid(app, {:items, 1})
+    row = Solve.controller_pid(app, {:items, id})
     Solve.subscribe(app, :items)
     :sys.suspend(sink)
 
     try do
       Controller.dispatch(row, :set, 1)
       :sys.get_state(row)
-      ^row = Solve.controller_pid(app, {:items, 1})
+      ^row = Solve.controller_pid(app, {:items, id})
       {:messages, [%Solve.DependencyUpdate{} = edit]} = Process.info(sink, :messages)
       raw = receive_update(app, :items)
 
       IO.inspect(
         %{
           rows: size,
+          scenario: scenario,
           op: edit.op,
           flat_words: :erts_debug.flat_size(edit),
           external_bytes: :erlang.external_size(edit),
@@ -156,7 +172,7 @@ defmodule SolveBench do
     {module, target} =
       case mode do
         :edit -> {SolveBench.App, {:items, 1}}
-        :filtered -> {SolveBench.Filtered, {:items, 1}}
+        mode when mode in [:filtered, :crossing] -> {SolveBench.Filtered, {:items, 1}}
         :unrelated -> {SolveBench.Filtered, :tick}
         _ -> {SolveBench.Structural, :layout}
       end
@@ -207,12 +223,14 @@ defmodule SolveBench do
   # Arrival times share a dispatch origin. Hold the collection message until all
   # sums arrive, so Lookup work cannot delay observing dependent convergence.
   defp sample(app, {target, driver}, sums, config, n) do
-    expected = expected_exposure(config, n)
+    crossing_out? = config.mode == :crossing and rem(n, 2) == 1
+    value = if crossing_out?, do: -n, else: n
+    expected = expected_exposure(config, value)
     before_app = info(app, :reductions)
     before_driver = info(driver, :reductions)
     before_sums = sum_reductions(sums)
     start = now()
-    Controller.dispatch(driver, :set, n)
+    Controller.dispatch(driver, :set, value)
     message = if config.mode != :unrelated, do: receive_update(app, :items)
     published = now()
     queued = info(self(), :message_queue_len)
@@ -248,9 +266,10 @@ defmodule SolveBench do
       reductions = info(self(), :reductions) - before_lookup
       installed = Lookup.collection(app, :items)
       true = map_size(installed.items) == config.size
-      true = hd(installed.ids) == expected.first
-      # Only the first item ever receives a non-zero value.
-      true = installed.items[expected.first].value == expected.sum
+      # The raw snapshot keeps the edited row even when the filter drops it.
+      first = if crossing_out?, do: 1, else: expected.first
+      true = hd(installed.ids) == first
+      true = installed.items[first].value == if(crossing_out?, do: value, else: expected.sum)
 
       Map.merge(metrics, %{
         publication_us: published - start,
@@ -265,7 +284,8 @@ defmodule SolveBench do
   defp expected_exposure(%{mode: mode, size: size}, n) do
     case mode do
       :edit -> %{first: 1, sum: n, tick: nil}
-      :filtered -> %{first: 1, sum: n, tick: 0}
+      :crossing when n < 0 -> %{first: 3, sum: 0, tick: 0}
+      mode when mode in [:filtered, :crossing] -> %{first: 1, sum: n, tick: 0}
       :unrelated -> %{first: 1, sum: 0, tick: n}
       :reorder -> %{first: if(rem(n, 2) == 1, do: size, else: 1), sum: 0, tick: nil}
       :churn -> %{first: n + 1, sum: 0, tick: nil}

@@ -230,37 +230,49 @@ a pure reorder builds just the new running ID list. If neither identity nor
 order changes, the app reuses the accepted snapshot without publishing. A crash
 removes the old item and route before restart. All dependency values come from
 the accepted source snapshot.
-New targets start with full values and versions. Filters, membership, reorder,
-route changes and uncertain sender bases use full versioned `:replace` messages.
+New targets start with full values and versions. Membership, reorder, route
+changes and uncertain sender bases use full versioned `:replace` messages.
 
 Reconciliation avoids dependency projection for literal inactive params, and normalizes
 the built-in default params function once at runtime setup. A running singleton with
 literal params projects only the snapshot bindings whose versions need delivery.
 Dynamic params and collection callbacks still get full dependency values, reused
 across params, startup and snapshot binding delivery.
-Filters must return deterministic results for a given snapshot; invocation counts
-are not a callback contract. Arbitrary dynamic params/collect callbacks are not cached
+Filters must return deterministic results for an ID and exposed row; invocation
+counts are not a callback contract. Dynamic params/collect callbacks are not cached
 across updates. Live singleton subscription handshakes still supply their current
 snapshot, even when it is newer than the coordinator's accepted value.
 
-For one existing row's value change the app can instead send a private
-`{:collection_edit, base}` dependency operation to a retained local unfiltered
-binding. Only the exact source, previous seeded/sent version and new collection
-version qualify, and only during that reconciliation. Each alias gets its own
-message. The edit carries the exact ID and one complete exposed row, not order,
-routes or the other items. Raw subscriptions and Lookup still get full snapshots.
+For one existing row's value change the app can send a private edit to a
+retained local binding. Only the exact source, previous seeded/sent version
+and new collection version qualify, and only during that reconciliation.
+Each alias gets its own message. Raw subscriptions and Lookup still get full
+snapshots. An edit does not need an acknowledgement.
 
-The controller requires the right app and key, an existing ID and consecutive
-collection versions `{0, r}` and `{0, r + 1}`. With the base installed, it
-replaces that row without changing order. The hook sees the entire updated
-collection before exposure, not a patch. An edit does not need an acknowledgement.
+- Unfiltered bindings receive `{:collection_edit, base}` with the ID and
+  complete exposed row, not order, routes or the other items.
+- For a fixed singleton's filtered binding, the app checks the previous and
+  new row against that key's predicate. If both pass, send the same edit.
+  If neither passes, send `{:collection_excluded, base}` with just the ID.
+  An entry or exit requires a full projection in source order. No projected
+  snapshot or previous row is retained in the app between turns.
+- Dynamic params and collect already need complete filtered inputs. Their
+  filtered bindings reuse those projections as full replacements.
 
-On a newer edit with a missing base or row, keep the last coherent value and
-request one asynchronous repair per affected key. Ignore further edits to that
-key until a matching snapshot or a newer full replacement arrives. The app
-checks the dependent PID, generation and declared binding and sends its current
-snapshot with the request token. The same app sends both edits and replies,
-so edits preceding the reply are covered by it. An equal reply clears the
+The controller requires the right app and key, an installed base and consecutive
+collection versions `{0, r}` and `{0, r + 1}`. An included row must already
+exist; replace only that exact ID without changing order. The hook sees the
+entire updated collection before exposure. An exclusion is only valid on a
+filtered key with the ID absent. It advances the version and runs exposure
+without changing the value or invoking `deps_changed/3`.
+
+On a newer edit with a missing base or conflicting membership, keep the last
+coherent value and request one asynchronous repair per affected key. Ignore
+further edits to that key until a matching snapshot or a newer full replacement
+arrives. The app checks the dependent PID, generation and declared binding and
+sends the current snapshot for that key (including its filter) with the request
+token. The same app sends both edits and replies, so the snapshot covers all
+edits preceding the reply. An equal reply clears the
 request without re-exposure. Recovery restores a value, not lost event history.
 No child writes directly to a dependent's collection. Other keys and events
 continue independently during repair.
@@ -269,7 +281,8 @@ Run `mix run bench/graph.exs` for fixed and dynamic singleton fan-out and
 concurrent direct versus app-routed producers. The runtime benchmark also
 samples private versus raw message sizes separately from the timed scenarios.
 
-Run `mix run bench/runtime.exs` for edits, filtered and unrelated updates, reorders and churn.
+Run `mix run bench/runtime.exs` for edits, stable and changing filter membership,
+unrelated updates, reorders and churn.
 Each scenario has a fresh Lookup owner. Publication and convergence both measure from dispatch
 until the owner receives the collection push or all expected dependent revisions, respectively.
 They overlap; do not add them. Lookup installation is timed separately after those arrivals.

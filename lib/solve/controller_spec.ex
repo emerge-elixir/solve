@@ -55,8 +55,9 @@ defmodule Solve.ControllerSpec do
   Binds a filtered collection snapshot.
 
   The predicate must return a deterministic result for an ID and exposed value.
-  Projections can be reused within one reconciliation; do not depend on how many
-  times the predicate is invoked. Filters are not evaluated for literal inactive params.
+  Solve may reuse a projection or check just the previous and current value of
+  one row. Do not depend on how many times the predicate is invoked. Filters are
+  not evaluated for literal inactive params.
   """
   @spec collection(atom(), (Solve.Collection.id(), map() -> boolean())) :: collection_binding()
   def collection(source, filter) when is_atom(source),

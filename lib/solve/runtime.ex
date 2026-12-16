@@ -124,7 +124,19 @@ defmodule Solve.Runtime do
 
   def handle_info({:repair_collection, target, pid, generation, key, token}, state)
       when is_pid(pid) and is_reference(token) do
-    CollectionDelivery.repair(state, target, pid, generation, key, token)
+    name = source_name(target)
+
+    # Reply in sender order using the declared projection, never a source or
+    # destination supplied by the request without checking the live target.
+    with %{pid: ^pid, snapshot: %{version: {^generation, _}}} <- state.targets[target],
+         %{^key => _} <- state.collection_inputs[name] do
+      binding =
+        Enum.find(state.controller_specs_by_name[name].dependency_bindings, &(&1.key == key))
+
+      message = dependency_message(binding, state.sources[binding.source])
+      send(pid, %{message | op: {:collection_repair, token}})
+    end
+
     {:noreply, state}
   end
 
@@ -744,36 +756,18 @@ defmodule Solve.Runtime do
 
     if old == nil or Map.get(old, :version) != source.version do
       state = unsubscribe_binding(old, state)
-      edit = if node(record.pid) == node(), do: state.collection_edit
-      message = snapshot_message(binding, source, old, edit, dependencies)
-      send(record.pid, message)
+
+      edit =
+        if state.collection_edit != nil and node(record.pid) == node() do
+          CollectionDelivery.edit(state, source_name(target), binding, source, old)
+        end
+
+      send(record.pid, edit || dependency_message(binding, source, dependencies))
       put_in(state.targets[target].bindings[binding.key], %{pid: nil, version: source.version})
     else
       state
     end
   end
-
-  # A single reconciliation can also publish other sources and start children.
-  # Match this exact publication and this binding's last seed/send, not just ID.
-  defp snapshot_message(
-         %{kind: :collection, filter: nil, source: name, key: key},
-         %{version: version, exposed_state: collection},
-         %{version: base},
-         {name, id, base, version},
-         _dependencies
-       ) do
-    %DependencyUpdate{
-      app: self(),
-      key: key,
-      op: {:collection_edit, base},
-      id: id,
-      value: Map.fetch!(collection.items, id),
-      version: version
-    }
-  end
-
-  defp snapshot_message(binding, source, _old, _edit, dependencies),
-    do: dependency_message(binding, source, dependencies)
 
   defp remove_pending_binding(%{sources: sources} = retry, _key) when map_size(sources) == 1 do
     cancel_binding_retry(retry)
@@ -909,13 +903,15 @@ defmodule Solve.Runtime do
     old = state.sources[source]
     value = state.targets[target].snapshot.exposed_state
 
-    if Map.fetch!(old.exposed_state.items, id) === value do
+    previous = Map.fetch!(old.exposed_state.items, id)
+
+    if previous === value do
       state
     else
       next =
         publish_collection(old, Collection.put(old.exposed_state, id, value), old.routes, state)
 
-      %{next | collection_edit: {source, id, old.version, next.sources[source].version}}
+      %{next | collection_edit: {source, id, previous, old.version, next.sources[source].version}}
     end
   end
 

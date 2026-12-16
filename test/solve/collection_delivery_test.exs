@@ -19,6 +19,21 @@ defmodule Solve.CollectionDeliveryTest do
     def deps_changed(state, values, _), do: %{history: [values | state.history]}
   end
 
+  defmodule Projection do
+    use Solve.Controller
+    @impl true
+    def init(_, _), do: %{history: []}
+    @impl true
+    def deps_changed(state, %{positive: view}, _), do: %{history: [view | state.history]}
+    @impl true
+    def expose(state, _, _) do
+      # An excluded row advances the version and runs exposure, but not the hook.
+      count = Process.get(:exposures, 0) + 1
+      Process.put(:exposures, count)
+      Map.put(state, :exposures, count)
+    end
+  end
+
   defmodule App do
     use Solve
     @impl true
@@ -33,6 +48,17 @@ defmodule Solve.CollectionDeliveryTest do
           collect: & &1.dependencies.layout.value
         ),
         controller!(name: :sink, module: History, dependencies: [all: collection(:rows)]),
+        controller!(
+          name: :filtered,
+          module: Projection,
+          dependencies: [positive: collection(:rows, fn _, row -> row.value > 0 end)]
+        ),
+        controller!(
+          name: :dynamic,
+          module: Projection,
+          params: fn ctx -> is_struct(ctx.dependencies.positive, Collection) end,
+          dependencies: [positive: collection(:rows, fn _, row -> row.value > 0 end)]
+        ),
         controller!(
           name: :views,
           module: History,
@@ -232,33 +258,33 @@ defmodule Solve.CollectionDeliveryTest do
     end
   end
 
-  test "repair requires a live generation and an unfiltered key; equal repair only clears pending" do
+  test "repair requires a live generation and an eligible key; equal repair only clears pending" do
     {app, sink} = start_graph()
     before = :sys.get_state(sink)
     {0, r} = before.dependency_versions.all
 
-    views = Solve.controller_pid(app, :views)
-    gen = :sys.get_state(views).generation
+    dynamic = Solve.controller_pid(app, :dynamic)
+    gen = :sys.get_state(dynamic).generation
     :sys.suspend(sink)
-    :sys.suspend(views)
+    :sys.suspend(dynamic)
 
     try do
       for {target, pid, generation, key} <- [
             {:sink, self(), before.generation, :all},
             {:sink, sink, before.generation + 1, :all},
             {:sink, sink, before.generation, :missing},
-            {:views, views, gen, :positive}
+            {:dynamic, dynamic, gen, :positive}
           ] do
         send(app, {:repair_collection, target, pid, generation, key, make_ref()})
       end
 
       :sys.get_state(app)
       assert {:messages, []} = Process.info(sink, :messages)
-      assert {:messages, []} = Process.info(views, :messages)
+      assert {:messages, []} = Process.info(dynamic, :messages)
       refute_received %DependencyUpdate{}
     after
       :sys.resume(sink)
-      :sys.resume(views)
+      :sys.resume(dynamic)
     end
 
     send(sink, edit(app, r + 2, 1, 7))
@@ -338,7 +364,108 @@ defmodule Solve.CollectionDeliveryTest do
     end
   end
 
-  test "each retained unfiltered key gets one compact edit; filters and reorders stay whole" do
+  test "stable filter membership uses compact updates with full-snapshot hook and exposure order" do
+    {app, _} = start_graph()
+    fixed = Solve.controller_pid(app, :filtered)
+    dynamic = Solve.controller_pid(app, :dynamic)
+    {0, r} = :sys.get_state(fixed).dependency_versions.positive
+    :sys.suspend(fixed)
+    :sys.suspend(dynamic)
+
+    try do
+      changes = [{nil, 2}, {1.0, -1}, {1, 3}, {nil, 0}, {1, 3.0}, {1.0, -2}]
+
+      full =
+        for {id, value} <- changes do
+          snapshot = change(app, {:rows, id}, value)
+
+          view =
+            Collection.new(Enum.filter(snapshot.exposed_state, fn {_, row} -> row.value > 0 end))
+
+          DependencyUpdate.replace(app, :positive, view, snapshot.version)
+        end
+
+      assert {:messages, ^full} = Process.info(dynamic, :messages)
+
+      assert {:messages, [kept, hidden, enter, leave, decimal, hidden_again]} =
+               Process.info(fixed, :messages)
+
+      assert kept === %{edit(app, r, nil, 2) | key: :positive}
+      assert hidden === excluded(app, r + 1, 1.0)
+      assert enter === Enum.at(full, 2)
+      assert enter.value.ids === [1, nil, false]
+      assert leave === Enum.at(full, 3)
+      assert leave.value.ids === [1, false]
+      assert decimal === %{edit(app, r + 4, 1, 3.0) | key: :positive}
+      assert hidden_again === excluded(app, r + 5, 1.0)
+    after
+      :sys.resume(fixed)
+      :sys.resume(dynamic)
+    end
+
+    actual = :sys.get_state(fixed)
+    expected = :sys.get_state(dynamic)
+    fields = [:dependencies, :dependency_versions, :state, :exposed_state, :revision]
+    assert Map.take(actual, fields) === Map.take(expected, fields)
+    assert actual.exposed_state.exposures == 7
+    assert length(actual.state.history) == 5
+    assert actual.dependency_versions.positive == {0, r + 6}
+  end
+
+  defp excluded(app, r, id) do
+    %{edit(app, r, id, 0) | key: :positive, op: {:collection_excluded, {0, r}}, value: nil}
+  end
+
+  test "a hidden edit after a missed entry repairs only the filtered projection" do
+    {app, _} = start_graph()
+    fixed = Solve.controller_pid(app, :filtered)
+    before = :sys.get_state(fixed)
+    change(app, {:rows, 1}, 4)
+
+    :sys.replace_state(fixed, fn _ ->
+      Process.put(:exposures, before.exposed_state.exposures)
+      before
+    end)
+
+    snapshot = change(app, {:rows, 1.0}, -1)
+    :sys.get_state(fixed)
+    :sys.get_state(app)
+    current = :sys.get_state(fixed)
+    assert current.collection_repairs == %{}
+    assert current.dependency_versions.positive == snapshot.version
+    assert current.dependencies.positive.ids === [1, nil, false]
+    assert current.dependencies.positive.items[1].value == 4
+    refute Map.has_key?(current.dependencies.positive.items, 1.0)
+    assert current.exposed_state.exposures == 2
+    assert length(current.state.history) == 2
+  end
+
+  test "exclusions require a filtered key, an absent row and a valid base" do
+    {app, sink} = start_graph()
+    views = Solve.controller_pid(app, :views)
+    before = :sys.get_state(views)
+    {0, r} = before.dependency_versions.positive
+    message = excluded(app, r, 1.0)
+    :sys.suspend(app)
+
+    try do
+      send(views, %{message | key: :first})
+      send(views, %{message | value: %{value: 1}})
+      send(views, %{message | version: {0, r + 2}})
+      send(sink, %{message | key: :all})
+      assert :sys.get_state(views) === before
+      assert :sys.get_state(sink).collection_repairs == %{}
+      send(views, %{message | id: false})
+      pending = :sys.get_state(views)
+      assert is_reference(pending.collection_repairs.positive)
+      assert pending.dependencies === before.dependencies
+      assert pending.dependency_versions === before.dependency_versions
+    after
+      :sys.resume(app)
+    end
+  end
+
+  test "each retained unfiltered key gets one compact edit; membership changes and reorders stay whole" do
     {app, sink} = start_graph()
     views = Solve.controller_pid(app, :views)
     stable = Solve.controller_pid(app, {:copies, :stable})

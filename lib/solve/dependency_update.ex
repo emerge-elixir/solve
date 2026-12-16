@@ -10,6 +10,7 @@ defmodule Solve.DependencyUpdate do
           | :collection_delete
           | :collection_reorder
           | {:collection_edit, {0, non_neg_integer()}}
+          | {:collection_excluded, {0, non_neg_integer()}}
           | {:collection_repair, reference()}
 
   @type t :: %__MODULE__{

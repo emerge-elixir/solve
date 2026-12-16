@@ -395,12 +395,12 @@ defmodule Solve.OptimizationTest do
     assert Lookup.status(app) == {:connected, app}
   end
 
-  test "projection is reused during startup and updates; literal inactive targets never filter" do
+  test "literal filters check only the edited row; inactive targets never filter" do
     patterns = [{Graph, :keep, 2}, {Graph, :inactive_filter, 2}]
     assert {app, [10, 0]} = counts(patterns, fn -> start_supervised!({Graph, name: nil}) end)
     child = Solve.controller_pid(app, {:items, 1})
 
-    assert {_, [10, 0]} =
+    assert {_, [2, 0]} =
              counts(patterns, fn ->
                Controller.dispatch(child, :set, 7)
                :sys.get_state(child)
@@ -559,8 +559,14 @@ defmodule Solve.OptimizationTest do
     assert {initial, [0, 0, 0]} = counts(patterns, fn -> set.(:tick, 1) end)
     assert :sys.get_state(sink).dependencies.tick == %{value: 1}
 
-    for {id, value, expected} <- [{3, 1, [3]}, {1, 2, [1, 3]}, {3, -1, [1]}, {3, -2, [1]}] do
-      assert {version, [10, 10, 2]} = counts(patterns, fn -> set.({:items, id}, value) end)
+    for {id, value, expected, work} <- [
+          {3, 1, [3], [2, 12, 1]},
+          {1, 2, [1, 3], [2, 12, 1]},
+          {3, -1, [1], [2, 12, 1]},
+          {3, -2, [1], [2, 2, 0]},
+          {1, 3, [1], [2, 2, 0]}
+        ] do
+      assert {version, ^work} = counts(patterns, fn -> set.({:items, id}, value) end)
       assert version > initial
       state = :sys.get_state(sink)
       assert state.dependency_versions.items == version
