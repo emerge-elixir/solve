@@ -8,6 +8,11 @@ defmodule Solve.OptimizationTest do
     @impl true
     def init(_params, _dependencies), do: %{value: 0}
     def set(value, state), do: %{state | value: value}
+
+    def handle_info({:inputs, owner}, state, deps) do
+      send(owner, {:inputs, self(), deps})
+      state
+    end
   end
 
   defmodule Sum do
@@ -600,6 +605,9 @@ defmodule Solve.OptimizationTest do
 
       assert :sys.get_state(row).dependency_versions.catalog ==
                state.targets.catalog.snapshot.version
+
+      send(row, {:inputs, self()})
+      assert_receive {:inputs, ^row, %{catalog: %{value: 0}}}
     end
   end
 

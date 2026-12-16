@@ -67,6 +67,42 @@ advance the counter during the call; accepted values change in later turns.
 This changes coordinator work, not the public graph or subscription topology.
 An established direct stream can advance while the coordinator is busy.
 
+### Lifecycle-only collection inputs
+
+A declaration has two uses: the app evaluates `params/1` and `collect/1`, and
+running children consume dependency values. The former always sees every
+binding. Only the latter can be narrowed, and only for collection children.
+The original graph, traversal, projections, child processes, public snapshots
+and event routes do not change.
+
+The controller compiler records versioned, private module metadata.
+It checks every clause of `init/2`, declared events and user
+`handle_info` handlers receiving dependencies. It accepts ignored arguments
+and literal map heads binding individual values, taking the union of their
+local keys. Even a named underscore variable must be unused in the other
+arguments, guards and body. A reference to the whole variable, including
+`deps.key`, keeps all inputs: a closure reading one field can capture the
+entire map, changing exposed function equality and notification history.
+The same conservative rule applies to unknown syntax, missing local keys,
+custom `expose/3` or `deps_changed/3`, raw GenServer extensions, later
+compile hooks, and absent or unrecognized metadata.
+
+The runtime resolves this proof against each spec at app startup. Like the
+static graph, it assumes fixed controller definitions for the app lifetime in
+embedded releases. Restart the Solve app when upgrading those definitions in
+place. Interactive nodes retain full delivery for reloadable modules; only
+sticky code is eligible there. Solve never makes application code sticky.
+
+For an omitted collection key there is no startup value, version, edit,
+repair or subsequent snapshot in the child. An empty first-hop binding list
+means no delivery, not a full rescan. For an omitted singleton key a private
+monitor-only registration preserves the source's subscriber monitors,
+independent refs, attachment ordering, retries, confirmation and unsubscribe.
+Neither the handshake nor a late confirmation carries the value. No update
+or stopped value goes to the child. Sources still visit these registrations
+when publishing. Opaque or reloadable singleton sources always use the
+original full stream, even for an otherwise unused key.
+
 ## Versions and message ordering
 
 Runtime item updates carry optional public `%Solve.Update{}` metadata:
@@ -185,11 +221,11 @@ new messages, subscription routes, transport metadata or implicit source dispatc
 
 ### Single bindings: direct versioned updates
 
-A controller starts with dependency values and versions already installed. The app seeds
+A controller starts with its live input values and versions already installed. The app seeds
 snapshot bindings from those versions instead of sending the values a second time. Children
 of one collection share the same initial versions but have independent subscription refs.
 
-A dependent still subscribes directly to its running singleton source. The initial handshake
+A live binding subscribes directly to its running singleton source. The initial handshake
 returns a complete value and version. The app forwards it only if its version differs from
 the installed seed. Later `%Solve.DependencyUpdate{op: :replace}` messages come directly
 from the source.

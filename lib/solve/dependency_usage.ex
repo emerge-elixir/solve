@@ -61,6 +61,61 @@ defmodule Solve.DependencyUsage do
     end
   end
 
+  # The graph and lifecycle contexts always use the declared specs. Only the
+  # private delivery plan may drop a collection input or silence a stream.
+  def delivery_specs(specs) do
+    mode = :code.get_mode()
+
+    Enum.reduce(specs, specs, fn
+      {name, %{variant: :collection, dependency_bindings: [_ | _]} = spec}, acc ->
+        case stable_reads(spec.module, mode) do
+          keys when is_list(keys) -> plan(acc, name, spec, keys, mode)
+          _ -> acc
+        end
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  # Don't freeze an inference across a code reload. Embedded releases have
+  # an app-lifetime graph; on interactive nodes only sticky code is stable.
+  defp stable_reads(module, mode) do
+    if mode == :embedded or :code.is_sticky(module), do: reads(module), else: :unknown
+  end
+
+  defp plan(specs, name, spec, keys, mode) do
+    bindings = spec.dependency_bindings
+    declared = MapSet.new(bindings, & &1.key)
+
+    if length(keys) < MapSet.size(declared) and Enum.all?(keys, &MapSet.member?(declared, &1)) do
+      # An opaque singleton may implement its own subscription protocol.
+      # Check once per source, not per alias or child.
+      opaque =
+        for source <- spec.dependencies,
+            %{variant: :singleton, module: module} <- [specs[source]],
+            stable_reads(module, mode) == :unknown,
+            into: MapSet.new(),
+            do: source
+
+      selected = select(bindings, MapSet.new(keys), opaque)
+      Map.put(specs, name, %{spec | dependency_bindings: selected})
+    else
+      specs
+    end
+  end
+
+  defp select(bindings, keys, opaque) do
+    Enum.flat_map(bindings, fn binding ->
+      cond do
+        MapSet.member?(keys, binding.key) -> [binding]
+        binding.kind == :collection -> []
+        MapSet.member?(opaque, binding.source) -> [binding]
+        true -> [%{binding | kind: :monitor}]
+      end
+    end)
+  end
+
   defp inputs(module, events, info) do
     handlers = for {name, arity} <- events, arity >= 3, do: {name, arity}
     handlers = if info in 3..5, do: [{:handle_info, info} | handlers], else: handlers

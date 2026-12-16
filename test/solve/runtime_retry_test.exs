@@ -56,6 +56,11 @@ defmodule Solve.RuntimeRetryTest do
     @impl true
     def init(_, _), do: %{value: 0}
     def set(value), do: %{value: value}
+
+    def handle_info({:inputs, owner}, state, deps) do
+      send(owner, {:inputs, self(), deps})
+      state
+    end
   end
 
   defmodule Sink do
@@ -155,6 +160,14 @@ defmodule Solve.RuntimeRetryTest do
            end)
 
     assert map_size(:sys.get_state(source).subscribers) == 11
+    Controller.dispatch(source, :set, 7)
+    :sys.statistics(source, :get)
+
+    for id <- 1..10 do
+      row = Solve.controller_pid(app, {:rows, id})
+      send(row, {:inputs, self()})
+      assert_receive {:inputs, ^row, %{source: %{value: 7}, gate: %{value: 10}}}
+    end
 
     # Retiring the same ten subscriptions also shares one wait budget.
     :sys.suspend(source)

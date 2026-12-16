@@ -90,6 +90,20 @@ defmodule Solve.Controller do
   controller initializes from its current dependency snapshot, not its old state.
   The callback name `:deps_changed` is reserved and cannot be declared in `events:`.
 
+  ## Dependencies used only for collection layout
+
+  `params/1` and `collect/1` always receive the complete dependency context.
+  In embedded releases, Solve can avoid copying an unused input, such as a
+  catalog used to determine row order, into every collection child. Ignored
+  arguments and literal map patterns such as `%{settings: settings}` can
+  establish which values a child needs. Reading the dependency map itself,
+  overriding `expose/3` or `deps_changed/3`, or ambiguous definitions keep
+  full delivery. No additional declaration is needed.
+
+  Reloadable modules in interactive mode retain full delivery. In an embedded
+  release the graph assumes fixed controller definitions for the lifetime of
+  the Solve app. Restart that app if replacing those definitions in place.
+
   ## Params and Callbacks
 
   `init_params` can have any shape, but it must be truthy. If it is `nil` or `false`, the
@@ -247,8 +261,8 @@ defmodule Solve.Controller do
         {:reply, {:error, :reentrant_subscribe}, server_state}
       end
 
-      def handle_call({:subscribe_dependency, {subscriber, _ref}, _}, _from, server_state)
-          when subscriber == self() do
+      def handle_call({op, {subscriber, _ref}, _}, _from, server_state)
+          when op in [:subscribe_dependency, :monitor_dependency] and subscriber == self() do
         {:reply, {:error, :reentrant_subscribe}, server_state}
       end
 
@@ -265,6 +279,11 @@ defmodule Solve.Controller do
 
       def handle_call({:subscribe_dependency, subscriber, key}, _from, server_state) do
         Solve.Controller.__handle_dependency_subscribe__(subscriber, key, server_state)
+      end
+
+      def handle_call({:monitor_dependency, {pid, ref} = subscriber, key}, _from, server_state)
+          when is_pid(pid) and is_reference(ref) do
+        Solve.Controller.__handle_dependency_subscribe__(subscriber, key, server_state, :monitor)
       end
 
       @impl GenServer
@@ -627,32 +646,41 @@ defmodule Solve.Controller do
   end
 
   @doc false
-  def __handle_dependency_subscribe__(subscriber, key, server_state) when is_pid(subscriber) do
-    __handle_dependency_subscribe__({subscriber, make_ref()}, key, server_state)
+  def __handle_dependency_subscribe__(subscriber, key, server_state, kind \\ :dependency)
+
+  def __handle_dependency_subscribe__(subscriber, key, server_state, kind)
+      when is_pid(subscriber) do
+    __handle_dependency_subscribe__({subscriber, make_ref()}, key, server_state, kind)
   end
 
-  def __handle_dependency_subscribe__({subscriber, ref}, key, server_state)
+  def __handle_dependency_subscribe__({subscriber, ref}, key, server_state, kind)
       when is_pid(subscriber) and is_reference(ref) do
     case Map.get(server_state.subscribers, ref) do
       nil ->
-        state = put_subscription(server_state, ref, subscriber, {:dependency, key})
-        {:reply, {:ok, __snapshot__(state), ref}, state}
+        state = put_subscription(server_state, ref, subscriber, {kind, key})
+        {:reply, {:ok, dependency_snapshot(state, kind), ref}, state}
 
-      %{subscriber: ^subscriber, kind: {:dependency, ^key}} ->
-        {:reply, {:ok, __snapshot__(server_state), ref}, server_state}
+      %{subscriber: ^subscriber, kind: {^kind, ^key}} ->
+        {:reply, {:ok, dependency_snapshot(server_state, kind), ref}, server_state}
 
       _other_subscription ->
         {:reply, :failed, server_state}
     end
   end
 
+  # Keep the same attachment and monitor lifetime, but never copy the
+  # catalog into an acknowledgement, including late confirmations.
+  defp dependency_snapshot(state, :monitor), do: %{__snapshot__(state) | exposed_state: nil}
+  defp dependency_snapshot(state, :dependency), do: __snapshot__(state)
+
   @doc false
   def __confirm_dependency__(target, ref, state) do
     case state.subscribers[ref] do
-      %{subscriber: subscriber, kind: {:dependency, key}} when is_pid(state.solve_app) ->
+      %{subscriber: subscriber, kind: {kind, key}}
+      when kind in [:monitor, :dependency] and is_pid(state.solve_app) ->
         send(
           state.solve_app,
-          {:dependency_attached, target, subscriber, key, ref, __snapshot__(state)}
+          {:dependency_attached, target, subscriber, key, ref, dependency_snapshot(state, kind)}
         )
 
       _ ->
@@ -1170,6 +1198,8 @@ defmodule Solve.Controller do
        ) do
     external_message
   end
+
+  defp build_subscriber_message(%{kind: {:monitor, _}}, _, _, _, _), do: nil
 
   defp build_subscriber_message(
          %{kind: {:dependency, key}},

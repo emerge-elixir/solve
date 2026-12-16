@@ -8,6 +8,7 @@ defmodule Solve.Runtime do
   alias Solve.ControllerSpec
   alias Solve.DependencyGraph
   alias Solve.DependencyUpdate
+  alias Solve.DependencyUsage
   alias Solve.Message
   alias Solve.SubscriberIndex
   alias Solve.Update
@@ -284,15 +285,18 @@ defmodule Solve.Runtime do
         {name, snapshot}
       end)
 
+    delivery = DependencyUsage.delivery_specs(specs)
+
     Map.merge(graph, %{
+      delivery_specs: delivery,
       supervisor: supervisor,
       start_timeout: start_timeout,
       app_params: params,
       generation: 0,
       targets: %{},
       revision_dependents: revision_dependents(graph.dependents_map, specs),
-      collection_bindings: collection_bindings(specs),
-      collection_inputs: CollectionDelivery.inputs(specs),
+      collection_bindings: collection_bindings(delivery),
+      collection_inputs: CollectionDelivery.inputs(delivery),
       collection_edit: nil,
       projection_slots: CollectionProjection.slots(specs),
       projections: %{},
@@ -338,9 +342,11 @@ defmodule Solve.Runtime do
   # in declaration order. Single-source specs already have the right list.
   defp collection_bindings(specs) do
     for {name, %{dependencies: [_, _ | _]} = spec} <- specs,
-        {source, bindings} <- collection_groups(spec.dependency_bindings),
+        groups = collection_groups(spec.dependency_bindings),
+        source <- spec.dependencies,
+        specs[source].variant == :collection,
         into: %{},
-        do: {{name, source}, bindings}
+        do: {{name, source}, Map.get(groups, source, [])}
   end
 
   defp collection_groups(bindings) do
@@ -404,7 +410,8 @@ defmodule Solve.Runtime do
 
       :collection ->
         with {:ok, entries, desired} <- collected_entries(spec, params, context),
-             {:ok, next, changes} <- reconcile_items(spec, entries, desired, state, inputs) do
+             {:ok, next, changes} <-
+               reconcile_items(state.delivery_specs[name], entries, desired, state, inputs) do
           finish_collection(name, entries, changes, next)
         else
           {:error, reason} -> {:stop, reason, state}
@@ -415,7 +422,7 @@ defmodule Solve.Runtime do
 
   # Select once for the whole consumer, including all its retained children.
   defp binding_mode({:collection_revision, source}, %{dependencies: [source]} = spec, state),
-    do: {:snapshots, spec.dependency_bindings, state.sources[source]}
+    do: {:snapshots, state.delivery_specs[spec.name].dependency_bindings, state.sources[source]}
 
   defp binding_mode({:collection_revision, source}, spec, state) do
     case Map.fetch(state.collection_bindings, {spec.name, source}) do
@@ -559,9 +566,17 @@ defmodule Solve.Runtime do
 
   defp startup_seed(spec, state, dependencies) do
     versions = dependency_versions(spec, state)
+    dependencies = dependencies || dependency_values(spec, state)
+
+    # Retain the full context in the coordinator. Project only the shared
+    # startup seed, never a separate value map per collection child.
+    values =
+      if map_size(versions) == map_size(dependencies),
+        do: dependencies,
+        else: Map.take(dependencies, Map.keys(versions))
 
     %{
-      dependencies: dependencies || dependency_values(spec, state),
+      dependencies: values,
       versions: versions,
       bindings: Map.new(versions, fn {key, version} -> {key, %{pid: nil, version: version}} end)
     }
@@ -710,7 +725,7 @@ defmodule Solve.Runtime do
   end
 
   defp sync_bindings(target, state, retry?, dependencies \\ nil) do
-    spec = Map.fetch!(state.controller_specs_by_name, source_name(target))
+    spec = Map.fetch!(state.delivery_specs, source_name(target))
     retry = state.targets[target].binding_retry
 
     # Issue every missing subscription before waiting for any reply. A slow
@@ -742,14 +757,19 @@ defmodule Solve.Runtime do
 
   defp sync_binding(
          target,
-         %{kind: :single} = binding,
+         %{kind: kind} = binding,
          %{pid: pid} = source,
          state,
          retry?,
          _dependencies
        )
-       when is_pid(pid),
+       when kind in [:single, :monitor] and is_pid(pid),
        do: sync_single_binding(target, binding, source, state, retry?)
+
+  defp sync_binding(target, %{kind: :monitor, key: key}, _stopped, state, _, _) do
+    {old, state} = pop_in(state.targets[target].bindings[key])
+    {:ok, unsubscribe_binding(old, state)}
+  end
 
   defp sync_binding(target, binding, source, state, _retry?, dependencies),
     do: {:ok, sync_snapshot_binding(target, binding, source, state, dependencies)}
@@ -769,17 +789,18 @@ defmodule Solve.Runtime do
       _ ->
         state = unsubscribe_binding(old, state)
         # A timed-out request may still be queued. Replay it with the same ref.
-        entry = if match?(%{pid: ^pid}, pending), do: pending, else: %{pid: pid, ref: make_ref()}
+        entry =
+          if match?(%{pid: ^pid}, pending), do: pending, else: binding_entry(pid, binding.kind)
 
-        request =
-          :gen_server.send_request(
-            pid,
-            {:subscribe_dependency, {record.pid, entry.ref}, binding.key}
-          )
+        op = if binding.kind == :monitor, do: :monitor_dependency, else: :subscribe_dependency
+        request = :gen_server.send_request(pid, {op, {record.pid, entry.ref}, binding.key})
 
         {:sent, state, entry, request}
     end
   end
+
+  defp binding_entry(pid, :single), do: %{pid: pid, ref: make_ref()}
+  defp binding_entry(pid, :monitor), do: %{pid: pid, ref: make_ref(), monitor_only: true}
 
   defp finish_single_binding(
          target,
@@ -806,6 +827,9 @@ defmodule Solve.Runtime do
         {state, Map.put(failed, key, entry)}
     end
   end
+
+  defp install_single_binding(target, key, %{monitor_only: true} = entry, _value, state),
+    do: put_in(state.targets[target].bindings[key], entry)
 
   defp install_single_binding(target, key, entry, %{version: version} = value, state) do
     record = state.targets[target]
@@ -904,7 +928,10 @@ defmodule Solve.Runtime do
   end
 
   defp dependency_versions(spec, state) do
-    Map.new(spec.dependency_bindings, &{&1.key, snapshot(&1.source, state).version})
+    for binding <- spec.dependency_bindings,
+        binding.kind != :monitor,
+        into: %{},
+        do: {binding.key, snapshot(binding.source, state).version}
   end
 
   defp binding_value(%{kind: :collection, filter: filter}, source) when is_function(filter, 2),
