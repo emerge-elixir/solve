@@ -225,9 +225,15 @@ items, and order from different revisions. There are no runtime direct child-to-
 collection subscriptions or separate runtime reorder patches.
 
 This intentionally favors one writer and valid intermediate state over the previous multi-writer
-patch mechanism. Full snapshot copying costs grow with collection size and fan-out; measure them
-with `mix run bench/runtime.exs`. Any future incremental optimization must retain one authoritative
-writer and apply its batch atomically.
+patch mechanism. Full snapshot copying costs grow with collection size and fan-out. Any future
+incremental optimization must retain one authoritative writer and apply its batch atomically.
+
+Run `mix run bench/runtime.exs` for edits, filtered and unrelated updates, reorders and churn.
+Each scenario has a fresh Lookup owner. Publication and convergence both measure from dispatch
+until the owner receives the collection push or all expected dependent revisions, respectively.
+They overlap; do not add them. Lookup installation is timed separately after those arrivals.
+`mix run bench/lookup.exs` also measures queue growth with a deliberately paused consumer.
+These are local diagnostics, not latency guarantees.
 
 Low-level standalone controller tests/clients may still use the existing collection patch
 constructors. Public `Collection.reorder/2` validates a unique permutation in one pass by
