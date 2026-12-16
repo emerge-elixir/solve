@@ -44,7 +44,7 @@ Add `solve` to your dependencies:
 ```elixir
 def deps do
   [
-    {:solve, "~> 0.3.3"}
+    {:solve, "~> 0.4.0"}
   ]
 end
 ```
@@ -106,6 +106,10 @@ iex(5)> Solve.subscribe(app_pid, :hello)
 ```
 Subscribing to a controller returns its currently exposed data and
 you also receive a message with new information whenever it changes.
+
+A controller cannot subscribe to itself. As of Solve 0.4, `Solve.subscribe` and
+`Solve.Lookup.solve` return `{:error, :reentrant_subscribe}` in that case.
+Inside a controller callback, use its state argument instead.
 
 You can unsubscribe using:
 ```elixir

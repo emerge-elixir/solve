@@ -1,9 +1,11 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0] - 2026-12-16
+
+### Breaking changes
+- `Solve.subscribe/2,3`, `Solve.Lookup.solve/1,2` and direct controller subscriptions now return `{:error, :reentrant_subscribe}` when the target controller is the caller or requested subscriber. Solve registers no interest and schedules no retries. In controller callbacks, use the state argument instead of subscribing to the controller itself.
 
 ### Changed
-- Controller self-subscriptions now return `{:error, :reentrant_subscribe}` without registering interest or scheduling retries. This includes `Solve.Lookup.solve/2`.
 - Skip unchanged collection filters for running singletons with literal params. Reuse collection snapshots when `collect/1` leaves the running children and their order unchanged.
 - Avoid duplicate startup dependency messages while still forwarding newer snapshots received during live subscription handshakes.
 - Index registrations by subscriber so unsubscribe and process death no longer scan unrelated targets or subscription refs.
@@ -16,7 +18,7 @@
 - Run PID-only timeout tests in parallel while retaining real public call timeouts.
 
 ### Fixed
-- Limit each controller start or replacement to three retries even when slow failures outlast the five-second restart window.
+- Limit each controller start or replacement to one initial attempt and at most three retries, even when slow failures outlast the five-second restart window. `:controller_start_timeout` still applies per attempt.
 - Reuse the same dependency subscription on attachment retries so a late request cannot leave duplicate update streams.
 - Share a one-second wait budget across optional reconciliation handshakes and yield between retry targets.
 - Stop Lookup from retaining dead PID interests after a named app restarts, while preserving explicit PID reads and live name rebinding.
