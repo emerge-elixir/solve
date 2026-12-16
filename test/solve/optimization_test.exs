@@ -1050,6 +1050,17 @@ defmodule Solve.OptimizationTest do
     assert stopped.routes == %{1 => replaced.routes[1]}
   end
 
+  test "a retained child compares params by value but keeps exact numeric IDs" do
+    entries = [{1, 1}, {1.0, nil}]
+    app = start_supervised!({Recollect, name: nil, params: entries})
+    catalog = Solve.controller_pid(app, :catalog)
+    before = :sys.get_state(app).sources.rows
+    Controller.dispatch(catalog, :set, {1, [{1, 1.0}, {1.0, false}]})
+    :sys.get_state(catalog)
+    assert :sys.get_state(app).sources.rows === before
+    assert before.exposed_state.ids === [1]
+  end
+
   test "a mixed collection change touches only started, stopped and replaced rows" do
     entries = for id <- 1..32, do: {id, true}
     app = start_supervised!({Recollect, name: nil, params: entries})

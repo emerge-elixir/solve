@@ -519,14 +519,13 @@ defmodule Solve.Runtime do
     end)
   end
 
+  defp reconcile_target(target, _spec, params, _callbacks, state, _inputs)
+       when params in [nil, false],
+       do: {:ok, stop_target(target, state)}
+
   defp reconcile_target(target, spec, params, callbacks, state, inputs) do
-    current = Map.get(state.targets, target)
-
-    cond do
-      params in [nil, false] ->
-        {:ok, stop_target(target, state)}
-
-      current != nil and current.params == params ->
+    case Map.get(state.targets, target) do
+      %{params: previous} = current when previous == params ->
         state =
           if current.callbacks !== callbacks do
             Controller.update_callbacks(current.pid, callbacks)
@@ -535,28 +534,28 @@ defmodule Solve.Runtime do
             state
           end
 
-        {:ok, sync_retained(target, state, inputs)}
+        case inputs.mode do
+          :singleton_revision ->
+            {:ok, state}
 
-      true ->
+          :full ->
+            {:ok, sync_bindings(target, state, false, inputs.dependencies)}
+
+          {:snapshots, bindings, source} ->
+            {:ok, sync_collection_bindings(target, state, bindings, source, inputs.dependencies)}
+        end
+
+      _ ->
         seed = inputs.seed || startup_seed(spec, state, inputs.dependencies)
         start_target(target, spec, params, callbacks, state, seed)
     end
   end
 
-  # Only the first hop can bypass subscription work. Don't feed a partial
-  # binding list to the retry machinery: it would cancel unrelated attempts.
-  defp sync_retained(_target, state, %{mode: :singleton_revision}), do: state
-
-  defp sync_retained(target, state, %{mode: {:snapshots, bindings, source}} = inputs) do
-    Enum.reduce(
-      bindings,
-      state,
-      &sync_snapshot_binding(target, &1, source, &2, inputs.dependencies)
-    )
+  # Don't feed a partial binding list to the retry machinery: it would
+  # cancel unrelated attempts. Recursive changes still use a full sync.
+  defp sync_collection_bindings(target, state, bindings, source, dependencies) do
+    Enum.reduce(bindings, state, &sync_snapshot_binding(target, &1, source, &2, dependencies))
   end
-
-  defp sync_retained(target, state, %{mode: :full, dependencies: dependencies}),
-    do: sync_bindings(target, state, false, dependencies)
 
   defp startup_seed(spec, state, dependencies) do
     versions = dependency_versions(spec, state)
