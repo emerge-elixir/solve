@@ -14,7 +14,8 @@ defmodule GraphBench.Sink do
   def expose(_, %{input: %{tick: 0}}, _), do: %{tick: 0}
 
   def expose({owner, branch, sink, change?}, %{input: input}, _) do
-    send(owner, {branch, sink, input.tick, input.start})
+    # Measure at the sink, not after the observer drains a wide fan-out.
+    send(owner, {branch, sink, input.tick, System.monotonic_time(:microsecond) - input.start})
     %{tick: if(change?, do: input.tick, else: 0)}
   end
 end
@@ -59,6 +60,10 @@ defmodule GraphBench do
   end
 
   defp run_case(n, width, dynamic, change?, mode) do
+    Task.async(fn -> measure(n, width, dynamic, change?, mode) end) |> Task.await(60_000)
+  end
+
+  defp measure(n, width, dynamic, change?, mode) do
     :persistent_term.put(App, {self(), n, width, dynamic, change?})
     {startup, {:ok, app}} = :timer.tc(App, :start_link, [[name: nil]])
 
@@ -74,6 +79,7 @@ defmodule GraphBench do
       workers = for {_, rec} <- state.targets, do: rec.pid
       for i <- 1..3, do: batch(app, sources, workers, width, mode, i)
       samples = for i <- 4..14, do: batch(app, sources, workers, width, mode, i)
+      if n > 1, do: gated_probe(app, sources, width, mode)
 
       per_branch =
         samples |> Enum.flat_map(& &1.latencies) |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
@@ -101,6 +107,24 @@ defmodule GraphBench do
     end
   end
 
+  # Outside the timed samples: stall one source, require every other callback
+  # before releasing it, then check the stalled stream drains in order too.
+  defp gated_probe(app, [{_, gated} | others] = sources, width, mode) do
+    first = 15 * @batch
+    :sys.suspend(gated)
+
+    try do
+      produce(app, sources, mode, first)
+      collect(length(others), width, first)
+      ^gated = Solve.controller_pid(app, :source_1)
+      @batch = info(gated, :message_queue_len)
+    after
+      :sys.resume(gated)
+    end
+
+    collect(1, width, first)
+  end
+
   defp batch(app, sources, workers, width, mode, index) do
     events = length(sources) * @batch
     before_app = info(app, :reductions)
@@ -108,37 +132,9 @@ defmodule GraphBench do
     first = index * @batch
     start = now()
 
-    tasks =
-      for {name, pid} <- sources do
-        Task.async(fn ->
-          for seq <- first..(first + @batch - 1) do
-            case mode do
-              :direct -> Solve.Controller.dispatch(pid, :set, {seq, now()})
-              :app -> Solve.dispatch(app, name, :set, {seq, now()})
-            end
-          end
-        end)
-      end
-
-    Enum.each(tasks, &Task.await/1)
+    produce(app, sources, mode, first)
     queue = info(app, :message_queue_len)
-
-    {seen, times} =
-      Enum.reduce(1..(events * width), {%{}, []}, fn _, {seen, times} ->
-        receive do
-          {branch, sink, seq, at} ->
-            key = {branch, sink}
-            ^seq = Map.get(seen, key, first)
-            {Map.put(seen, key, seq + 1), [{branch, now() - at} | times]}
-        after
-          5_000 -> raise "missing callback"
-        end
-      end)
-
-    true =
-      map_size(seen) == length(sources) * width and
-        Enum.all?(seen, fn {_, next} -> next == first + @batch end)
-
+    times = collect(length(sources), width, first)
     done = now()
     # Fence return traffic after the last callback; exclude barriers from latency.
     Enum.each(workers, &:sys.statistics(&1, :get))
@@ -154,6 +150,44 @@ defmodule GraphBench do
       app_red: div(info(app, :reductions) - before_app, events),
       worker_red: div(reductions(workers) - before_workers, events)
     }
+  end
+
+  defp produce(app, sources, mode, first) do
+    tasks =
+      for {name, pid} <- sources do
+        Task.async(fn ->
+          for seq <- first..(first + @batch - 1) do
+            case mode do
+              :direct -> Solve.Controller.dispatch(pid, :set, {seq, now()})
+              :app -> Solve.dispatch(app, name, :set, {seq, now()})
+            end
+          end
+        end)
+      end
+
+    Enum.each(tasks, &Task.await/1)
+  end
+
+  defp collect(n, width, first) do
+    events = n * @batch
+
+    {seen, times} =
+      Enum.reduce(1..(events * width), {%{}, []}, fn _, {seen, times} ->
+        receive do
+          {branch, sink, seq, elapsed} ->
+            key = {branch, sink}
+            ^seq = Map.get(seen, key, first)
+            {Map.put(seen, key, seq + 1), [{branch, elapsed} | times]}
+        after
+          5_000 -> raise "missing callback"
+        end
+      end)
+
+    true =
+      map_size(seen) == n * width and
+        Enum.all?(seen, fn {_, next} -> next == first + @batch end)
+
+    times
   end
 
   defp p(values, fraction), do: Enum.at(Enum.sort(values), ceil(length(values) * fraction) - 1)
