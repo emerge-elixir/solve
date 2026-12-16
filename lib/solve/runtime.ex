@@ -121,7 +121,8 @@ defmodule Solve.Runtime do
     end
   end
 
-  def handle_info({:DOWN, ref, :process, pid, reason}, state) do
+  def handle_info({:DOWN, ref, :process, pid, reason}, state)
+      when is_reference(ref) and is_pid(pid) do
     case Map.get(state.target_by_monitor, ref) do
       nil ->
         if Map.get(state.subscriber_monitors, pid) == ref do
