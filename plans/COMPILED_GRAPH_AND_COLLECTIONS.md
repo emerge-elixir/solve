@@ -581,3 +581,62 @@ All 298 tests passed on the three local Elixir/OTP pairs from section 9 with
 seed 77112, four schedulers and eight cases. Strict quality checks passed on
 all three. On OTP 29 ./ci-tests.sh all (default schedulers, zero Dialyzer
 errors) and mix docs --warnings-as-errors also passed.
+
+## 12. Conservative lifecycle-only collection inputs
+
+Comparison base: cec5c01. Remove unused copies, not graph edges, controller
+processes, source monitors or scheduled lifecycle work. No new public API.
+
+- [x] Prove that the child ignores the map or uses literal map patterns only.
+      Check all clauses, guards, arguments, handlers and expanded bodies.
+      Keep the complete map on uncertainty. In particular, even a closure
+      reading a single field can capture the map and affect notifications.
+- [x] Keep reloadable definitions on full delivery. Use the proof only for
+      embedded releases with a fixed graph lifetime or sticky modules. Do
+      not pin application code. Keep opaque singleton protocols unchanged.
+- [x] Narrow the shared seed, versions, snapshot bindings and repair keys.
+      Keep explicit empty first-hop lists and both full lifecycle contexts.
+- [x] Preserve singleton monitor ownership, refs and retry lifetimes without
+      sending unused values in acknowledgements, confirmations or updates.
+      Keep streams direct for live aliases while the app is suspended.
+- [x] Test real dependency readers in the binding and stalled-source cases.
+      Check both ignored inputs and live readers in bench/lifecycle.exs.
+
+Use the candidate scripts on both trees, MIX_ENV=prod and four schedulers,
+Elixir 1.20.4 / OTP 29.1.1. Median of three alternating runs. Each sample
+reverses the layout, drains all children, checks order and PID retention,
+and sums child process memory after each of two forced collections. Under
+Mix the benchmark pins only its own fixtures to exercise the stable path.
+
+    Ignored list input        After first GC, MiB     After second GC, MiB
+    Children                    base     new            base     new
+    128                         2.66    0.36            1.10    0.36
+    512                        27.00    1.46           16.89    1.46
+    1024                      139.62    2.91           54.00    2.91
+
+At 1024 rows the catalog went from 5126 to zero flat words per child.
+The source retained all 1025 monitors. Source reductions for the reversal
+went from 99497 to 15534; app work was 21746 vs 21752. Source publication
+still visits the registrations. A live reader kept 5126 words and 54 MiB
+after the second GC on both trees. The scalar control used 2.91 MiB on
+both. Heap sizes vary with GC; these are neither RSS nor throughput gains.
+Closures in user callbacks or params can independently retain the catalog.
+
+With 256 dynamic singleton consumers app reductions/event were 10829 vs
+10826. All 21 runtime cases retained zero app calls for 100 warm reads.
+A real embedded release passed all 16 audit cases, including late macros,
+custom GenServer handlers, missing keys and source monitor counts. Both
+closure probes kept the two expected subscriber pushes. The interactive
+reload probe retained full delivery before and after child replacement.
+
+The 500-operation trace matched the base across Mix and embedded releases
+using deterministic external-term encoding for hook hashes. Default map
+serialization varied between boot modes. Comparing the decoded dependency
+maps, versions, collected values, routes changed and exposed revisions also
+matched exactly across the two releases.
+
+All 307 tests and strict quality checks passed on the three local pairs from
+section 9. On each pair a separate Mix release booted in embedded mode,
+ran a 1024-child direct-delivery check with the coordinator paused and passed
+116 targeted tests. On OTP 29 ./ci-tests.sh all passed with zero Dialyzer
+errors, skipped checks or unnecessary skips.

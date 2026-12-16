@@ -4,6 +4,11 @@ defmodule BindingBench.Item do
   @impl true
   def init(_, _), do: %{value: 0}
   def set(value), do: %{value: value}
+
+  def handle_info({:inputs, owner}, state, deps) do
+    send(owner, {:inputs, self(), deps})
+    state
+  end
 end
 
 defmodule BindingBench.App do
@@ -119,7 +124,15 @@ defmodule BindingBench do
       calls = count_calls(fn -> edit.(37) end)
 
       for {sink, i} <- Enum.with_index(sinks, 1) do
-        deps = :sys.get_state(sink).dependencies
+        # A real reader keeps these bindings live in embedded releases too.
+        send(sink, {:inputs, self()})
+
+        deps =
+          receive do
+            {:inputs, ^sink, values} -> values
+          after
+            1_000 -> raise "missing dependency read"
+          end
 
         cond do
           driver == :tick -> 37 = deps.tick.value
