@@ -121,7 +121,8 @@ defmodule Solve.Runtime do
     end
   end
 
-  def handle_info({:DOWN, ref, :process, pid, reason}, state) do
+  def handle_info({:DOWN, ref, :process, pid, reason}, state)
+      when is_reference(ref) and is_pid(pid) do
     case Map.get(state.target_by_monitor, ref) do
       nil ->
         if Map.get(state.subscriber_monitors, pid) == ref do
@@ -137,6 +138,28 @@ defmodule Solve.Runtime do
 
   def handle_info({:EXIT, supervisor, reason}, %{supervisor: supervisor} = state) do
     {:stop, {:controller_supervisor_exit, reason}, state}
+  end
+
+  def handle_info(
+        {:dependency_attached, target, subscriber, key, ref, %Update{app: app, pid: pid} = value},
+        state
+      )
+      when app == self() do
+    # A timed-out call may complete after the final retry. Only the current
+    # dependent and its still-pending source/ref pair can accept confirmation.
+    case state.targets[target] do
+      %{
+        pid: ^subscriber,
+        binding_retry: %{sources: %{^key => %{pid: ^pid, ref: ^ref} = entry}} = retry
+      } ->
+        state = install_single_binding(target, key, entry, value, state)
+        # Only this key changed. Don't rescan other pending aliases per reply.
+        retry = remove_pending_binding(retry, key)
+        {:noreply, put_in(state.targets[target].binding_retry, retry)}
+
+      _ ->
+        {:noreply, state}
+    end
   end
 
   def handle_info({:retry_attachment, _, _, _, _, _} = message, state),
@@ -554,14 +577,28 @@ defmodule Solve.Runtime do
     spec = Map.fetch!(state.controller_specs_by_name, source_name(target))
     retry = state.targets[target].binding_retry
 
-    {state, failed} =
-      Enum.reduce(spec.dependency_bindings, {state, %{}}, fn binding, {acc, failed} ->
+    # Issue every missing subscription before waiting for any reply. A slow
+    # source can consume the wait budget, never another key's attempt.
+    {state, failed, requests} =
+      Enum.reduce(spec.dependency_bindings, {state, %{}, []}, fn binding,
+                                                                 {acc, failed, requests} ->
         source = snapshot(binding.source, acc)
 
         case sync_binding(target, binding, source, acc, retry?, dependencies) do
-          {:ok, acc} -> {acc, failed}
-          {:failed, acc, entry} -> {acc, Map.put(failed, binding.key, entry)}
+          {:ok, acc} ->
+            {acc, failed, requests}
+
+          {:pending, entry} ->
+            {acc, Map.put(failed, binding.key, entry), requests}
+
+          {:sent, acc, entry, request} ->
+            {acc, failed, [{binding.key, entry, request} | requests]}
         end
+      end)
+
+    {state, failed} =
+      Enum.reduce(Enum.reverse(requests), {state, failed}, fn request, acc ->
+        finish_single_binding(target, request, acc)
       end)
 
     finish_binding_retry(target, state, failed, retry, retry?)
@@ -591,48 +628,57 @@ defmodule Solve.Runtime do
         {:ok, state}
 
       {_, %{pid: ^pid}} when not retry? ->
-        {:failed, state, pending}
+        {:pending, pending}
 
       _ ->
         state = unsubscribe_binding(old, state)
         # A timed-out request may still be queued. Replay it with the same ref.
         entry = if match?(%{pid: ^pid}, pending), do: pending, else: %{pid: pid, ref: make_ref()}
 
-        slots = if retry?, do: map_size(record.binding_retry.sources), else: 1
+        request =
+          :gen_server.send_request(
+            pid,
+            {:subscribe_dependency, {record.pid, entry.ref}, binding.key}
+          )
 
-        {result, state} =
-          attachment_call(state, slots, fn timeout ->
-            safe_dependency_subscribe(pid, {record.pid, entry.ref}, binding.key, timeout)
-          end)
-
-        finish_single_binding(target, binding, entry, result, state)
+        {:sent, state, entry, request}
     end
   end
 
   defp finish_single_binding(
          target,
-         binding,
-         entry,
-         {:ok, %{version: version} = value, ref},
-         state
+         {key, %{pid: pid, ref: ref} = entry, request},
+         {state, failed}
        ) do
+    {result, state} = attachment_call(state, &:gen_server.receive_response(request, &1))
+
+    case result do
+      {:reply, {:ok, %Update{pid: ^pid} = value, ^ref}} ->
+        {install_single_binding(target, key, entry, value, state), failed}
+
+      other ->
+        # receive_response abandons the reply on timeout, not the queued call.
+        # A cast from the same sender follows it even if no retries remain.
+        if other == :timeout, do: GenServer.cast(pid, {:confirm_dependency, target, ref})
+
+        # Preserve a seed across retries, but never keep a detached live ref.
+        state =
+          if match?(%{ref: _}, state.targets[target].bindings[key]),
+            do: update_in(state.targets[target].bindings, &Map.delete(&1, key)),
+            else: state
+
+        {state, Map.put(failed, key, entry)}
+    end
+  end
+
+  defp install_single_binding(target, key, entry, %{version: version} = value, state) do
     record = state.targets[target]
 
     # The live snapshot can be newer than the value installed at init.
-    unless match?(%{version: ^version}, record.bindings[binding.key]),
-      do: send(record.pid, dependency_message(binding, value))
+    unless match?(%{version: ^version}, record.bindings[key]),
+      do: send(record.pid, dependency_message(%{key: key}, value))
 
-    {:ok, put_in(state.targets[target].bindings[binding.key], %{entry | ref: ref})}
-  end
-
-  defp finish_single_binding(target, binding, entry, :failed, state) do
-    # Preserve a seed across retries, but never keep a detached live ref.
-    state =
-      if match?(%{ref: _}, state.targets[target].bindings[binding.key]),
-        do: update_in(state.targets[target].bindings, &Map.delete(&1, binding.key)),
-        else: state
-
-    {:failed, state, entry}
+    put_in(state.targets[target].bindings[key], entry)
   end
 
   defp sync_snapshot_binding(target, binding, source, state, dependencies) do
@@ -647,6 +693,14 @@ defmodule Solve.Runtime do
       state
     end
   end
+
+  defp remove_pending_binding(%{sources: sources} = retry, _key) when map_size(sources) == 1 do
+    cancel_binding_retry(retry)
+    nil
+  end
+
+  defp remove_pending_binding(retry, key),
+    do: %{retry | sources: Map.delete(retry.sources, key)}
 
   defp finish_binding_retry(_target, state, failed, nil, _retry?) when map_size(failed) == 0,
     do: state
@@ -727,7 +781,7 @@ defmodule Solve.Runtime do
 
   defp unsubscribe_binding(%{pid: pid, ref: ref}, state) when is_pid(pid) do
     {_, state} =
-      attachment_call(state, 1, fn timeout ->
+      attachment_call(state, fn timeout ->
         try do
           GenServer.call(pid, {:unsubscribe, ref}, timeout)
         catch
@@ -741,10 +795,10 @@ defmodule Solve.Runtime do
   defp unsubscribe_binding(_entry, state), do: state
 
   # Charge only time inside optional attachment calls, not child startup,
-  # graph traversal or user callbacks. Split a retry turn across missing keys.
-  defp attachment_call(state, slots, fun) do
-    share_ms = max(1, div(@attachment_timeout, slots))
-    timeout = min(div(state.attachment_wait_us, 1_000), share_ms)
+  # graph traversal or user callbacks. Even with no time left, collect replies
+  # already in the mailbox and release outstanding request monitors.
+  defp attachment_call(state, fun) do
+    timeout = div(state.attachment_wait_us, 1_000)
     {elapsed, result} = :timer.tc(fun, [timeout])
     {result, %{state | attachment_wait_us: max(0, state.attachment_wait_us - elapsed)}}
   end
@@ -909,7 +963,7 @@ defmodule Solve.Runtime do
       current = snapshot(target, state)
 
       Enum.reduce(subscribers, state, fn subscriber, acc ->
-        {result, acc} = attachment_call(acc, 1, &safe_snapshot(current.pid, subscriber, &1))
+        {result, acc} = attachment_call(acc, &safe_snapshot(current.pid, subscriber, &1))
 
         {value, acc} = finish_subscription(result, current, subscriber, acc, 0)
         send(subscriber, Update.message(value))
@@ -1012,14 +1066,6 @@ defmodule Solve.Runtime do
     end
   catch
     :exit, reason -> {:error, reason}
-  end
-
-  defp safe_dependency_subscribe(_pid, _subscriber, _key, 0), do: :failed
-
-  defp safe_dependency_subscribe(pid, subscriber, key, timeout) do
-    Controller.subscribe_dependency(pid, subscriber, key, timeout)
-  catch
-    :exit, _reason -> :failed
   end
 
   defp record_failure(target, reason, state, attempt \\ 1) do

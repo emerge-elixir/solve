@@ -187,17 +187,24 @@ A changed failed source PID starts a fresh chain; success or target retirement c
 it. Exhaustion alone does not restart a live controller.
 
 Each reconciliation shares one second of waiting across optional dependency
-attachments, internal detachments and external observer reattachments. Once the
-budget is spent, missing bindings go through the normal retry path; observer and
-internal detach requests can still be sent without waiting for replies. Mandatory
-startup snapshots, supervisor work, user callbacks and explicit raw unsubscribe
-are outside this budget. It is not a wall-clock deadline for graph reconciliation.
+attachments, internal detachments and external observer reattachments. For each
+active target, the coordinator sends all missing singleton requests before
+waiting for their replies. Even with no wait budget left, it sends each request
+and collects any replies already available. Mandatory startup snapshots,
+supervisor work, user callbacks and explicit raw unsubscribe are outside this
+budget. It is not a wall-clock deadline for graph reconciliation.
+
+A timeout discards the reply, not the queued request. The coordinator then
+asks the source to confirm the installed ref. Sender ordering puts this check
+after the request. The source returns its current snapshot if the stream exists.
+Even after retry exhaustion, the coordinator accepts a confirmation only for
+the pending dependent PID, binding key, source PID and ref. The first success
+resolves that key; duplicate and obsolete confirmations have no effect.
 
 Expired retry timers join a FIFO. The coordinator handles one retry target per
-mailbox turn, checking generation and token at execution time. A binding retry
-splits its wait allowance across missing keys. This lets unrelated requests run
-between retries without transferring subscription ownership to another process.
-A backlog can delay an individual retry beyond its timer delay.
+mailbox turn, checking generation and token at execution time. This lets
+unrelated requests run between retries without transferring subscription
+ownership to another process. A backlog can delay a retry beyond its timer delay.
 
 ### Collection bindings: app-owned atomic snapshots
 

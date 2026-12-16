@@ -159,6 +159,9 @@ defmodule Solve.Lookup do
   @doc """
   Reads a controller's exposed value. A controller looking up its own target
   receives `{:error, :reentrant_subscribe}` without acquiring an interest.
+
+  During controller initialization, use the supplied dependencies instead.
+  The app is waiting for initialization to finish and cannot answer a lookup.
   """
   @spec solve(GenServer.server() | nil, target()) :: map() | nil | {:error, :reentrant_subscribe}
   def solve(app, target) do

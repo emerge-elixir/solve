@@ -267,6 +267,13 @@ defmodule Solve.UnsubscribeTest do
     assert Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, app)
   end
 
+  test "an unowned DOWN with a missing monitor ref is ignored" do
+    app = app()
+    before = :sys.get_state(app)
+    send(app, {:DOWN, nil, :process, self(), :normal})
+    assert :sys.get_state(app) === before
+  end
+
   test "third-party removal retains other targets and rejects stale subscriber DOWN" do
     app = app()
     worker = worker()
