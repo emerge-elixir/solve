@@ -297,8 +297,12 @@ No child writes directly to a dependent's collection. Other keys and events
 continue independently during repair.
 
 Run `mix run bench/graph.exs` for fixed and dynamic singleton fan-out and
-concurrent direct versus app-routed producers. The runtime benchmark also
-samples private versus raw message sizes separately from the timed scenarios.
+concurrent direct versus app-routed producers. `mix run bench/bindings.exs`
+measures coordinator work as unrelated bindings grow and compares shared and
+distinct filters on row edits and unrelated ticks. It counts calls separately
+from reductions and measures the cache's additional storage in the app.
+The runtime benchmark samples private versus raw message sizes separately
+from the timed scenarios.
 
 Run `mix run bench/runtime.exs` for edits, stable and changing filter membership,
 unrelated updates, reorders and churn.

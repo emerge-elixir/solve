@@ -2,6 +2,7 @@
 
 Status: implemented and validated locally. Section 9 covers the first pass.
 Section 10 extends it to retained bindings, structural changes and filters.
+Section 11 covers source-specific bindings and shared lifecycle projections.
 Base: Solve v0.4.1 (ca7eb0e).
 Branch: feat/compiled-graph-and-collections.
 
@@ -513,3 +514,70 @@ to 232304 via the app. No general throughput or startup claim.
 
 All 292 tests passed locally on the three pairs in section 9 with the same
 seed and scheduler settings. The exact CI patch releases remain for CI.
+
+## 11. Source-specific bindings and shared lifecycle projections
+
+Comparison base: 3d5197c. Continue to visit the complete ordered list of
+consumers on a collection child revision. Narrow only the work each retained
+target performs. No new public API or change to raw or Lookup messages.
+
+- [x] Compile ordered collection binding lists once for mixed-source specs.
+      Select once per dependent, not per child. Keep alias order and separate
+      versions. A retained target does no unrelated subscription work on a
+      row revision. New targets and recursive identity changes still get full
+      reconciliation. Do not pass a partial list into retry bookkeeping.
+- [x] Group deterministic filters by exact source and function, including
+      captures. Cache a single latest version per reusable group per app.
+      Share between dynamic params and collect contexts, including aliases.
+      Do not retain projections solely for a fixed singleton, an inactive
+      literal or a single use with no other input. This extends section 10:
+      fixed bindings still use edits without a persistent projection cache.
+- [x] Rebuild on every new collection version, including reorder, replacement,
+      crash and recovery. Preserve callback counts and complete inputs when
+      other sources change and when dynamic targets leave and reenter.
+- [x] Keep the unchanged singleton path cheap. Compare target generations
+      instead of fetching two snapshots to detect a lifecycle change. Avoid
+      a per-child helper call on the direct revision path.
+
+Run the candidate bench/bindings.exs on both trees as in section 9. Use
+Elixir 1.20.4 / OTP 29.1.1, four schedulers and MIX_ENV=prod. Medians of
+three alternating runs, five warmups and 31 measured updates per case.
+Check call counts separately on one additional update. These are app
+reductions including a coordinator barrier, not end-to-end latency.
+
+    Coordinator reductions per update          3d5197c    follow-up
+    1 fixed sink, no unrelated sources              210          185
+    1 fixed sink, 256 unrelated sources            3794          186
+    128 children, 32 unrelated sources each       71041        10682
+    8 dynamic consumers, shared filter, tick     129250          486
+    8 dynamic consumers, shared filter, row      131369        18385
+    8 dynamic consumers, distinct filters, row   135309       132228
+
+For 128 children the binding visits fell from 4224 to 128. For eight
+consumers over 4000 rows, unrelated ticks ran all eight params callbacks
+but no predicates instead of 32000. A row edit ran 4000 predicates for
+the shared filter and 32000 for eight distinct closures. Different captures
+are not interchangeable just because the current results happen to match.
+
+With half the rows visible, the cache retained 11335 additional words for
+one shared projection or 90565 for eight distinct ones. This measures the
+cache above the source snapshots inside the app, counting shared terms only
+once, not total process memory. Distinct filters on frequently edited rows
+trade extra storage for little benefit unless other inputs also change.
+
+The 500-operation probe from section 10 matched the base. All 21 runtime
+cases kept zero coordinator calls for 100 warm reads, and both gated Lookup
+owners queued all 20 pushes. Timing remained mixed: at 4000 rows the p50
+was 192 vs 193 us for one sum, 294 vs 262 us for four, 3104 vs 3101 us for
+reorder and 2820 vs 2938 us for churn.
+
+Eleven graph runs per tree showed 60 vs 60 app reductions per event for 256
+fixed consumers and 12363 vs 10829 for 256 dynamic ones. With 16 producers
+and eight changing sinks each, median events/s went from 223385 to 235078
+direct and 234217 to 231255 via the app. Ranges overlapped substantially.
+Do not infer a general throughput gain from reduced coordination work.
+
+All 298 tests passed on the three local Elixir/OTP pairs from section 9 with
+seed 77112, four schedulers and eight cases. Strict quality checks passed on
+all three. On OTP 29 ./ci-tests.sh all (default schedulers, zero Dialyzer
+errors) and mix docs --warnings-as-errors also passed.
