@@ -230,11 +230,15 @@ with `mix run bench/runtime.exs`. Any future incremental optimization must retai
 writer and apply its batch atomically.
 
 Low-level standalone controller tests/clients may still use the existing collection patch
-constructors. Public `Collection.reorder/2` requires a unique permutation of current keys and
-rejects invalid input immediately. `Collection.new/1` builds ordered collections in one pass and
-rejects duplicates. Numeric keys such as `1` and `1.0` are distinct. Enumerable reduction
-fetches items in ID order only as consumed, including correct halt/suspend continuations;
-count uses the items-map size. Explicit `to_list/1` still materializes the whole collection.
+constructors. Public `Collection.reorder/2` validates a unique permutation in one pass by
+removing each ID from a temporary copy of the remaining keys. Numeric keys such as `1` and
+`1.0` are distinct. Prefer `Collection.new/1` for bulk construction: it rejects duplicates and
+avoids copying the existing ID list on every append as repeated `put/3` calls would.
+
+Enumerable reduction fetches items in ID order only as consumed, including correct halt/suspend
+continuations; count uses the items-map size. Limited inspection fetches only the requested
+prefix of values. It may check later IDs to preserve Elixir's keyword-list formatting. Explicit
+`to_list/1` and unlimited inspection still materialize the whole collection.
 
 ## External APIs
 
