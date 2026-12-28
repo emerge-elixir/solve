@@ -1,7 +1,7 @@
 defmodule Solve.UnsubscribeFixture do
   import ExUnit.Assertions
   import ExUnit.Callbacks
-  alias Solve.{Controller, Update}
+  alias Solve.Controller
 
   defmodule Value do
     use Solve.Controller, events: [:set, :run]
@@ -15,6 +15,7 @@ defmodule Solve.UnsubscribeFixture do
     end
 
     # Used to create an indirect synchronous call cycle without changing runtime code.
+    @impl true
     def handle_call(:barrier, _from, state), do: {:reply, :ok, state}
   end
 
@@ -94,13 +95,11 @@ defmodule Solve.UnsubscribeFixture do
   end
 
   def set(app, target, value) do
-    pid = Solve.controller_pid(app, target)
+    pid = Solve.TestRuntime.worker(app, target)
     Controller.dispatch(pid, :set, value)
-    assert %Update{exposed_state: %{value: ^value}} = Controller.subscribe_snapshot(pid, app)
+    assert %{value: ^value} = :sys.get_state(pid).exposed_state
 
-    eventually(fn ->
-      :sys.get_state(app).targets[target].snapshot.exposed_state == %{value: value}
-    end)
+    Solve.TestRuntime.settle(app)
   end
 
   def suspended(pid, fun) do
@@ -128,42 +127,8 @@ defmodule Solve.UnsubscribeTest do
   use ExUnit.Case, async: false
 
   import Solve.UnsubscribeFixture, except: [app: 0]
-  alias Solve.{Collection, Controller, DependencyUpdate, Message, Update}
+  alias Solve.{Controller, Message, Update}
   alias Solve.UnsubscribeFixture.{App, Value}
-
-  defmodule Faulty do
-    use GenServer
-    def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
-    def __events__, do: []
-    @impl true
-    def init(opts), do: {:ok, Map.new(opts)}
-    @impl true
-    def handle_call({:subscribe_snapshot, _subscriber}, _from, state) do
-      snapshot = %Update{
-        app: state.solve_app,
-        controller_name: state.controller_name,
-        pid: self(),
-        version: {state.generation, 0},
-        exposed_state: %{value: 1}
-      }
-
-      {:reply, snapshot, state}
-    end
-
-    def handle_call({:unsubscribe_external, _subscriber}, _from, %{params: :die} = state),
-      do: {:stop, :normal, state}
-
-    def handle_call({:unsubscribe_external, _subscriber}, _from, state),
-      do: {:reply, :unexpected, state}
-  end
-
-  defmodule FaultyApp do
-    use Solve
-    @impl true
-    def controllers do
-      [controller!(name: :source, module: Faulty, params: fn %{app_params: params} -> params end)]
-    end
-  end
 
   defmodule SelfCallingApp do
     use Solve
@@ -194,77 +159,27 @@ defmodule Solve.UnsubscribeTest do
     :ok
   end
 
-  test "controller detachment removes only the external stream and retains shared monitors" do
-    pid = start_supervised!({Value, params: 1, solve_app: :raw})
-    worker = worker()
-    other = worker()
-    Controller.subscribe(pid, worker)
-    Controller.subscribe(pid, worker)
-    Controller.subscribe(pid, other)
-    {:ok, _, dependency} = Controller.subscribe_dependency(pid, worker, :source)
-    {:ok, _, encoder} = Controller.subscribe_with(pid, worker, &{:encoded, &1})
-    before = :sys.get_state(pid)
-    monitor = before.subscriber_monitor_refs_by_pid[worker]
-
-    assert :ok = Controller.unsubscribe_external(pid, worker)
-    assert :ok = Controller.unsubscribe_external(pid, worker)
-    after_remove = :sys.get_state(pid)
-    refute Map.has_key?(after_remove.external_subscription_refs_by_pid, worker)
-    assert after_remove.subscriber_monitor_refs_by_pid[worker] == monitor
-    assert map_size(after_remove.subscribers) == 3
-
-    Controller.dispatch(pid, :set, 2)
-    messages = barrier(pid, worker)
-    assert Enum.any?(messages, &match?(%DependencyUpdate{key: :source, value: %{value: 2}}, &1))
-    assert {:encoded, %{value: 2}} in messages
-    refute Enum.any?(messages, &match?(%Message{}, &1))
-    assert [%Message{payload: %Update{exposed_state: %{value: 2}}}] = barrier(pid, other)
-
-    Controller.unsubscribe(pid, dependency)
-    assert :sys.get_state(pid).subscriber_monitor_refs_by_pid[worker] == monitor
-    Controller.unsubscribe(pid, encoder)
-    refute Map.has_key?(:sys.get_state(pid).subscriber_monitor_refs_by_pid, worker)
-    Controller.unsubscribe_external(pid, other)
-    assert :sys.get_state(pid).subscribers == %{}
-    assert :sys.get_state(pid).external_subscription_refs_by_pid == %{}
-    assert Process.info(pid, :monitors) == {:monitors, []}
-
-    Controller.subscribe(pid, worker)
-    assert :sys.get_state(pid).subscriber_monitor_refs_by_pid[worker] != monitor
-    send(pid, {:DOWN, monitor, :process, worker, :normal})
-    Controller.dispatch(pid, :set, 3)
-    assert [%Message{payload: %Update{exposed_state: %{value: 3}}}] = barrier(pid, worker)
-  end
-
   test "unsubscribe stops raw updates but not controllers or other subscribers" do
     app = app()
-    source = Solve.controller_pid(app, :source)
+    source = Solve.TestRuntime.worker(app, :source)
     worker = worker()
     assert %{value: 1} = Solve.subscribe(app, :source)
     Solve.subscribe(app, :source)
     Solve.subscribe(app, :source, worker)
     assert :ok = Solve.unsubscribe(app, :source)
     assert :ok = Solve.unsubscribe(app, :source)
-    assert :sys.get_state(app).subscribers.source == MapSet.new([worker])
-    refute Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, self())
+    assert Solve.TestRuntime.subscribers(app).source == MapSet.new([worker])
+    assert :sys.get_state(source).audience == MapSet.new([worker])
     set(app, :source, 3)
-    assert [%Message{payload: %Update{exposed_state: %{value: 3}}}] = barrier(source, worker)
-    refute_receive %Message{}, 20
-    assert Solve.controller_pid(app, :source) == source
-    assert :ok = Solve.unsubscribe(app, :source, worker)
-    assert :sys.get_state(app).subscribers == %{}
-    assert :sys.get_state(app).subscriber_monitors == %{}
-  end
 
-  test "app unsubscribe also removes the shared direct stream without an interest record" do
-    app = app()
-    source = Solve.controller_pid(app, :source)
-    worker = worker()
-    Controller.subscribe(source, worker)
-    assert :sys.get_state(app).subscribers == %{}
+    assert [%Message{payload: %Update{exposed_state: %{value: 3}}}] =
+             barrier(Solve.TestRuntime.manager(app, :source), worker)
+
+    refute_receive %Message{}, 20
+    assert Solve.TestRuntime.worker(app, :source) == source
     assert :ok = Solve.unsubscribe(app, :source, worker)
-    refute Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, worker)
-    assert Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, app)
+    assert Solve.TestRuntime.subscribers(app) == %{}
+    assert Solve.TestRuntime.state(app, :other).subscriber_monitors == %{}
   end
 
   test "an unowned DOWN with a missing monitor ref is ignored" do
@@ -280,21 +195,21 @@ defmodule Solve.UnsubscribeTest do
     Solve.subscribe(app, :source)
     Solve.subscribe(app, :source, worker)
     Solve.subscribe(app, :other, worker)
-    monitor = :sys.get_state(app).subscriber_monitors[worker]
+    monitor = Solve.TestRuntime.state(app, :other).subscriber_monitors[worker]
     assert :ok = Solve.unsubscribe(app, :source, worker)
-    assert :sys.get_state(app).subscriber_monitors[worker] == monitor
-    assert MapSet.member?(:sys.get_state(app).subscribers.source, self())
+    assert Solve.TestRuntime.state(app, :other).subscriber_monitors[worker] == monitor
+    assert MapSet.member?(Solve.TestRuntime.subscribers(app).source, self())
     assert :ok = Solve.unsubscribe(app, :other, worker)
-    refute Map.has_key?(:sys.get_state(app).subscriber_monitors, worker)
+    refute Map.has_key?(Solve.TestRuntime.state(app, :other).subscriber_monitors, worker)
     Solve.subscribe(app, :other, worker)
-    new_monitor = :sys.get_state(app).subscriber_monitors[worker]
+    new_monitor = Solve.TestRuntime.state(app, :other).subscriber_monitors[worker]
     assert new_monitor != monitor
-    send(app, {:DOWN, monitor, :process, worker, :normal})
-    assert :sys.get_state(app).subscriber_monitors[worker] == new_monitor
+    send(Solve.TestRuntime.manager(app, :other), {:DOWN, monitor, :process, worker, :normal})
+    assert Solve.TestRuntime.state(app, :other).subscriber_monitors[worker] == new_monitor
     set(app, :other, 4)
 
     assert [%Message{payload: %Update{exposed_state: %{value: 4}}}] =
-             barrier(Solve.controller_pid(app, :other), worker)
+             barrier(Solve.TestRuntime.manager(app, :other), worker)
   end
 
   test "unknown and stopped targets are no-ops and invalid subscribers raise" do
@@ -305,53 +220,49 @@ defmodule Solve.UnsubscribeTest do
       assert :ok = Solve.unsubscribe(app, target)
     end
 
-    assert :sys.get_state(app).subscribers == %{}
-    assert :sys.get_state(app).subscriber_monitors == %{}
+    assert Solve.TestRuntime.subscribers(app) == %{}
+    assert Solve.TestRuntime.state(app, :other).subscriber_monitors == %{}
 
     assert_raise ArgumentError, ~r/expects a pid subscriber/, fn ->
       Solve.unsubscribe(app, :source, :not_a_pid)
-    end
-
-    assert_raise ArgumentError, ~r/expects a pid subscriber/, fn ->
-      Controller.unsubscribe_external(Solve.controller_pid(app, :source), :not_a_pid)
     end
   end
 
   test "app-PID interest is removable without detaching the mandatory observer" do
     app = app()
-    source = Solve.controller_pid(app, :source)
-    observer = Solve.controller_pid(app, :observer)
+    source = Solve.TestRuntime.worker(app, :source)
+    observer = Solve.TestRuntime.worker(app, :observer)
     Solve.subscribe(app, :source, app)
 
     suspended(source, fn ->
       assert :ok = Solve.unsubscribe(app, :source, app)
     end)
 
-    refute Map.has_key?(:sys.get_state(app).subscribers, :source)
-    assert Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, app)
+    refute Map.has_key?(Solve.TestRuntime.subscribers(app), :source)
+    refute MapSet.member?(:sys.get_state(source).audience, app)
     set(app, :source, 5)
 
     eventually(fn ->
       :sys.get_state(observer).exposed_state.dependencies.source == %{value: 5}
     end)
 
-    assert Solve.controller_pid(app, :observer) == observer
+    assert Solve.TestRuntime.worker(app, :observer) == observer
   end
 
   test "removed subscriptions do not return after params replacement, stop, or restart" do
     app = app()
     worker = worker()
-    original = Solve.controller_pid(app, :derived)
+    original = Solve.TestRuntime.worker(app, :derived)
     Solve.subscribe(app, :derived, worker)
     Solve.unsubscribe(app, :derived, worker)
     set(app, :source, 3)
-    replacement = Solve.controller_pid(app, :derived)
+    replacement = Solve.TestRuntime.worker(app, :derived)
     assert replacement != original
     set(app, :source, false)
-    assert Solve.controller_pid(app, :derived) == nil
+    assert Solve.TestRuntime.worker(app, :derived) == nil
     set(app, :source, 4)
-    current = Solve.controller_pid(app, :derived)
-    refute Map.has_key?(:sys.get_state(current).external_subscription_refs_by_pid, worker)
+    current = Solve.TestRuntime.worker(app, :derived)
+    refute MapSet.member?(:sys.get_state(current).audience, worker)
     assert barrier(app, worker) ++ barrier(current, worker) == []
   end
 
@@ -359,13 +270,13 @@ defmodule Solve.UnsubscribeTest do
   test "controller crash cannot reattach a removed subscriber" do
     app = app()
     worker = worker()
-    source = Solve.controller_pid(app, :source)
+    source = Solve.TestRuntime.worker(app, :source)
     Solve.subscribe(app, :source, worker)
     Solve.unsubscribe(app, :source, worker)
     Process.exit(source, :kill)
-    eventually(fn -> Solve.controller_pid(app, :source) not in [nil, source] end)
-    current = Solve.controller_pid(app, :source)
-    refute Map.has_key?(:sys.get_state(current).external_subscription_refs_by_pid, worker)
+    eventually(fn -> Solve.TestRuntime.worker(app, :source) not in [nil, source] end)
+    current = Solve.TestRuntime.worker(app, :source)
+    refute MapSet.member?(:sys.get_state(current).audience, worker)
     assert barrier(app, worker) ++ barrier(current, worker) == []
   end
 
@@ -375,18 +286,24 @@ defmodule Solve.UnsubscribeTest do
     set(app, :catalog, [{1, :integer}, {1.0, :float}])
     for target <- [:items, {:items, 1}, {:items, 1.0}], do: Solve.subscribe(app, target, worker)
     Solve.unsubscribe(app, {:items, 1}, worker)
-    assert Map.has_key?(:sys.get_state(app).subscribers, {:items, 1.0})
+    assert Map.has_key?(Solve.TestRuntime.subscribers(app), {:items, 1.0})
     set(app, {:items, 1}, :changed)
 
-    assert [%Message{payload: %Update{controller_name: :items, exposed_state: collection}}] =
-             barrier(app, worker)
+    assert [
+             %Message{
+               payload: %Update{
+                 controller_name: :items,
+                 exposed_state: {:item, 1, %{value: :changed}}
+               }
+             }
+           ] =
+             barrier(Solve.TestRuntime.worker(app, {:items, 1}), worker)
 
-    assert Collection.fetch(collection, 1) == {:ok, %{value: :changed}}
     Solve.unsubscribe(app, :items, worker)
     set(app, {:items, 1.0}, :float_changed)
 
     assert [%Message{payload: %Update{controller_name: {:items, id}}}] =
-             barrier(Solve.controller_pid(app, {:items, 1.0}), worker)
+             barrier(Solve.TestRuntime.worker(app, {:items, 1.0}), worker)
 
     assert id === 1.0
     assert barrier(app, worker) == []
@@ -395,12 +312,9 @@ defmodule Solve.UnsubscribeTest do
     set(app, :catalog, [{1, :reborn}, {1.0, :reborn}])
     assert barrier(app, worker) == []
 
-    for id <- [1, 1.0] do
-      pid = Solve.controller_pid(app, {:items, id})
-      refute Map.has_key?(:sys.get_state(pid).external_subscription_refs_by_pid, worker)
-    end
+    assert Solve.TestRuntime.state(app, :items).subscribers == %{}
 
-    projection = Solve.controller_pid(app, :item_observer)
+    projection = Solve.TestRuntime.worker(app, :item_observer)
 
     eventually(fn ->
       :sys.get_state(projection).exposed_state.dependencies.items.ids === [1, 1.0]
@@ -410,43 +324,41 @@ defmodule Solve.UnsubscribeTest do
   test "self-subscription is rejected before registration for singleton and item targets" do
     app = app()
     set(app, :catalog, [{1, :row}])
+
+    # The catalog fence precedes the observer's independent publication.
+    # Drain that update before taking a snapshot of the entire runtime.
+    eventually(fn ->
+      observer = Solve.TestRuntime.worker(app, :item_observer)
+      :sys.get_state(observer).exposed_state.dependencies.items.ids == [1]
+    end)
+
     owner = self()
 
     for target <- [:source, {:items, 1}] do
-      pid = Solve.controller_pid(app, target)
-      before = :sys.get_state(app)
+      pid = Solve.TestRuntime.worker(app, target)
+      before = Solve.TestRuntime.state(app, target)
       controller = :sys.get_state(pid)
 
       assert {:error, :reentrant_subscribe} = Solve.subscribe(app, target, pid)
       assert {:error, :reentrant_subscribe} = Solve.subscribe_snapshot(app, target, pid)
-      assert {:error, :reentrant_subscribe} = Controller.subscribe(pid, pid)
-      assert {:error, :reentrant_subscribe} = Controller.subscribe_snapshot(pid, pid)
-
-      assert {:error, :reentrant_subscribe} =
-               Controller.subscribe_with(pid, pid, &Function.identity/1)
-
-      assert {:error, :reentrant_subscribe} = Controller.subscribe_dependency(pid, pid, :input)
-
-      assert {:error, :reentrant_subscribe} =
-               Controller.subscribe_dependency(pid, {pid, make_ref()}, :input)
 
       Controller.dispatch(pid, :run, fn ->
-        send(owner, {Solve.subscribe(app, target), Controller.subscribe(self())})
+        send(owner, {:self_subscribe, Solve.subscribe(app, target)})
       end)
 
-      assert_receive {{:error, :reentrant_subscribe}, {:error, :reentrant_subscribe}}
-      assert :sys.get_state(app) == before
+      assert_receive {:self_subscribe, {:error, :reentrant_subscribe}}
+      assert Solve.TestRuntime.state(app, target) == before
       assert :sys.get_state(pid) == controller
     end
   end
 
   test "reentrant calls reject before mutation but explicit app interest can be removed" do
     app = app()
-    source = Solve.controller_pid(app, :source)
+    source = Solve.TestRuntime.worker(app, :source)
     worker = worker()
     Solve.subscribe(app, :source, worker)
     Solve.subscribe(app, :source, app)
-    before = :sys.get_state(app)
+    before = Solve.TestRuntime.state(app, :source)
     caller = self()
 
     Controller.dispatch(source, :run, fn ->
@@ -454,20 +366,20 @@ defmodule Solve.UnsubscribeTest do
     end)
 
     assert_receive {:reentrant, {:error, :reentrant_unsubscribe}}, 1_000
-    after_reject = :sys.get_state(app)
+    after_reject = Solve.TestRuntime.state(app, :source)
 
-    assert Map.take(after_reject, [:subscribers, :subscriber_monitors, :pending_attachments]) ==
-             Map.take(before, [:subscribers, :subscriber_monitors, :pending_attachments])
+    assert Map.take(after_reject, [:subscribers, :subscriber_monitors]) ==
+             Map.take(before, [:subscribers, :subscriber_monitors])
 
-    assert Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, worker)
+    assert MapSet.member?(after_reject.subscribers.source, worker)
 
     Controller.dispatch(source, :run, fn ->
       send(caller, {:observer_removed, Solve.unsubscribe(app, :source, app)})
     end)
 
     assert_receive {:observer_removed, :ok}, 1_000
-    assert :sys.get_state(app).subscribers.source == MapSet.new([worker])
-    assert Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, app)
+    assert Solve.TestRuntime.subscribers(app).source == MapSet.new([worker])
+    refute MapSet.member?(:sys.get_state(source).audience, app)
   end
 
   test "app callbacks retain normal GenServer self-call exit behavior" do
@@ -476,19 +388,10 @@ defmodule Solve.UnsubscribeTest do
     assert Process.alive?(app)
   end
 
-  test "a target dying during the handshake counts as successful detachment" do
-    app = app(FaultyApp, params: :die)
-    source = Solve.controller_pid(app, :source)
-    Solve.subscribe(app, :source)
-    assert :ok = Solve.unsubscribe(app, :source)
-    eventually(fn -> Solve.controller_pid(app, :source) not in [nil, source] end)
-    assert :sys.get_state(app).subscribers == %{}
-  end
-
   @tag :capture_log
   test "a target already dead when unsubscribe is handled counts as detached" do
     app = app()
-    source = Solve.controller_pid(app, :source)
+    source = Solve.TestRuntime.worker(app, :source)
     worker = worker()
     Solve.subscribe(app, :source, worker)
 
@@ -508,21 +411,14 @@ defmodule Solve.UnsubscribeTest do
       end)
 
     assert :ok = Task.await(task)
-    eventually(fn -> Solve.controller_pid(app, :source) not in [nil, source] end)
-    assert :sys.get_state(app).subscribers == %{}
-    assert barrier(app, worker) == []
-  end
-
-  test "unexpected controller replies do not claim successful physical detachment" do
-    app = app(FaultyApp, params: :bad_reply)
-    source = Solve.controller_pid(app, :source)
-    Solve.subscribe(app, :source)
-
-    assert {:error, {:unsubscribe_failed, {:unexpected_reply, :unexpected}}} =
-             Solve.unsubscribe(app, :source)
-
-    assert :sys.get_state(app).subscribers == %{}
-    assert Solve.controller_pid(app, :source) == source
+    eventually(fn -> Solve.TestRuntime.worker(app, :source) not in [nil, source] end)
+    assert Solve.TestRuntime.subscribers(app) == %{}
+    # The manager may already have published loss and restart while the
+    # directory was suspended. Nothing after detachment may be delivered.
+    manager = Solve.TestRuntime.manager(app, :source)
+    barrier(manager, worker)
+    set(app, :source, 42)
+    assert barrier(manager, worker) == []
   end
 
   test "new unsubscribe calls remove newer interests and names address the replacement app" do
@@ -533,14 +429,14 @@ defmodule Solve.UnsubscribeTest do
     Solve.unsubscribe(name, :source, worker)
     Solve.subscribe(name, :source, worker)
     Solve.unsubscribe(name, :source, worker)
-    assert :sys.get_state(first).subscribers == %{}
+    assert Solve.TestRuntime.subscribers(first) == %{}
     GenServer.stop(first)
     replacement = app(App, name: name)
     Solve.subscribe(name, :source, worker)
     assert {:noproc, _} = catch_exit(Solve.unsubscribe(first, :source, worker))
-    assert MapSet.member?(:sys.get_state(replacement).subscribers.source, worker)
+    assert MapSet.member?(Solve.TestRuntime.subscribers(replacement).source, worker)
     assert :ok = Solve.unsubscribe(name, :source, worker)
-    assert :sys.get_state(replacement).subscribers == %{}
+    assert Solve.TestRuntime.subscribers(replacement) == %{}
   end
 
   test "global and via app names support unsubscribe" do
@@ -554,17 +450,16 @@ defmodule Solve.UnsubscribeTest do
       app = app(App, name: name)
       Solve.subscribe(name, :source)
       assert :ok = Solve.unsubscribe(name, :source)
-      assert :sys.get_state(app).subscribers == %{}
+      assert Solve.TestRuntime.subscribers(app) == %{}
     end
   end
 
-  test "subscriber DOWN removes only that PID's targets and refs across a disconnect wave" do
+  test "subscriber DOWN removes only that PID's targets across a disconnect wave" do
     app = app()
-    source = Solve.controller_pid(app, :source)
     Solve.subscribe(app, :source)
     Solve.subscribe(app, {:items, 1.0})
-    before = :sys.get_state(app)
-    controller = :sys.get_state(source)
+    before = Solve.TestRuntime.state(app, :items)
+    source = Solve.TestRuntime.state(app, :source)
     clients = for _ <- 1..50, do: spawn(fn -> Process.sleep(:infinity) end)
     on_exit(fn -> Enum.each(clients, &Process.exit(&1, :kill)) end)
 
@@ -572,37 +467,43 @@ defmodule Solve.UnsubscribeTest do
       for target <- [:source, :source, {:items, id}, {:items, 1.0}] do
         Solve.subscribe(app, target, pid)
       end
-
-      {:ok, _, _} = Controller.subscribe_dependency(source, pid, :input)
-      {:ok, _, _} = Controller.subscribe_with(source, pid, &Function.identity/1)
     end
 
     first = hd(clients)
 
-    assert :sys.get_state(app).subscriber_targets[first] ==
-             MapSet.new([:source, {:items, 1}, {:items, 1.0}])
+    assert Solve.TestRuntime.state(app, :items).subscriber_targets[first] ==
+             MapSet.new([{:items, 1}, {:items, 1.0}])
 
-    assert MapSet.size(:sys.get_state(source).subscription_refs_by_pid[first]) == 3
+    assert Solve.TestRuntime.state(app, :source).subscriber_targets[first] == :source
+
     assert :ok = Solve.unsubscribe(app, {:items, 1}, first)
     assert :ok = Solve.unsubscribe(app, :source, first)
-    assert :sys.get_state(app).subscriber_targets[first] === {:items, 1.0}
-    assert MapSet.size(:sys.get_state(source).subscription_refs_by_pid[first]) == 2
+    assert Solve.TestRuntime.state(app, :items).subscriber_targets[first] === {:items, 1.0}
+    refute Map.has_key?(Solve.TestRuntime.state(app, :source).subscriber_targets, first)
 
     Enum.each(clients, &Process.exit(&1, :kill))
-    eventually(fn -> :sys.get_state(app).subscriber_monitors == before.subscriber_monitors end)
-    eventually(fn -> :sys.get_state(source).subscribers == controller.subscribers end)
-    assert :sys.get_state(app).subscriber_targets == before.subscriber_targets
-    assert :sys.get_state(app).subscribers == before.subscribers
-    assert :sys.get_state(source).subscription_refs_by_pid == controller.subscription_refs_by_pid
 
-    assert :sys.get_state(source).subscriber_monitor_refs_by_pid ==
-             controller.subscriber_monitor_refs_by_pid
+    eventually(fn ->
+      Solve.TestRuntime.state(app, :items).subscriber_monitors == before.subscriber_monitors
+    end)
+
+    eventually(fn ->
+      Solve.TestRuntime.state(app, :source).subscriber_monitors == source.subscriber_monitors
+    end)
+
+    assert Solve.TestRuntime.state(app, :source).subscriber_targets == source.subscriber_targets
+    assert Solve.TestRuntime.state(app, :items).subscriber_targets == before.subscriber_targets
+
+    eventually(fn ->
+      Solve.TestRuntime.subscribers(app) ==
+        Map.put(before.subscribers, :source, MapSet.new([self()]))
+    end)
   end
 
-  test "subscription churn leaves no retained targets, monitors, or retry entries" do
+  test "subscription churn leaves no retained targets or monitors" do
     app = app()
     worker = worker()
-    baseline = :sys.get_state(app)
+    baseline = Solve.TestRuntime.state(app, :items)
 
     for id <- 1..50 do
       set(app, :catalog, [{id, true}])
@@ -611,13 +512,13 @@ defmodule Solve.UnsubscribeTest do
     end
 
     set(app, :catalog, [])
-    state = :sys.get_state(app)
+    state = Solve.TestRuntime.state(app, :items)
     assert state.subscribers == baseline.subscribers
     assert state.subscriber_monitors == baseline.subscriber_monitors
     assert state.subscriber_targets == baseline.subscriber_targets
-    assert state.pending_attachments == baseline.pending_attachments
+    assert state.workers == %{}
     assert Map.keys(state.targets) |> Enum.sort() == Map.keys(baseline.targets) |> Enum.sort()
-    assert Process.info(app, :monitors) |> elem(1) |> length() == map_size(baseline.targets)
+    assert {:monitors, []} = Process.info(Solve.TestRuntime.manager(app, :items), :monitors)
   end
 
   defp app(module \\ App, opts \\ []) do
@@ -635,53 +536,53 @@ defmodule Solve.UnsubscribeTest do
   end
 end
 
-defmodule Solve.UnsubscribeControllerTimeoutTest do
+defmodule Solve.UnsubscribeBusyControllerTest do
   use ExUnit.Case, async: true
   import Solve.UnsubscribeFixture
   alias Solve.{Controller, Message, Update}
 
-  test "controller timeout removes interest and an idempotent retry confirms queued detach" do
+  test "removal is idempotent while the controller is suspended" do
     app = app()
-    source = Solve.controller_pid(app, :source)
+    source = Solve.TestRuntime.worker(app, :source)
     worker = worker()
     Solve.subscribe(app, :source, worker)
 
     suspended(source, fn ->
-      assert {:error, :timeout} = Solve.unsubscribe(app, :source, worker)
-      refute Map.has_key?(:sys.get_state(app).subscribers, :source)
-      assert Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, worker)
-      assert {:error, :timeout} = Solve.unsubscribe(app, :source, worker)
+      assert :ok = Solve.unsubscribe(app, :source, worker)
+      refute Map.has_key?(Solve.TestRuntime.subscribers(app), :source)
+      assert :ok = Solve.unsubscribe(app, :source, worker)
     end)
 
     assert :ok = Solve.unsubscribe(app, :source, worker)
-    assert Solve.controller_pid(app, :source) == source
-    refute Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, worker)
-    assert :sys.get_state(app).pending_attachments == %{}
+    assert Solve.TestRuntime.worker(app, :source) == source
+    refute MapSet.member?(:sys.get_state(source).audience, worker)
   end
 
   test "queued detach cannot overtake resubscribe to the same controller" do
     app = app()
-    source = Solve.controller_pid(app, :source)
+    source = Solve.TestRuntime.worker(app, :source)
     worker = worker()
     Solve.subscribe(app, :source, worker)
 
-    suspended(source, fn ->
-      assert {:error, :timeout} = Solve.unsubscribe(app, :source, worker)
-      assert %{value: 1} = Solve.subscribe(app, :source, worker)
-    end)
+    task =
+      suspended(source, fn ->
+        assert :ok = Solve.unsubscribe(app, :source, worker)
+        task = Task.async(fn -> Solve.subscribe(app, :source, worker) end)
+        eventually(fn -> Solve.TestRuntime.subscribers(app)[:source] == MapSet.new([worker]) end)
+        assert Task.yield(task, 0) == nil
+        task
+      end)
 
-    # Repeat subscribe to acknowledge the queued requests and consume the retry chain.
-    Solve.subscribe(app, :source, worker)
+    assert %{value: 1} = Task.await(task)
     barrier(source, worker)
     set(app, :source, 9)
     assert [%Message{payload: %Update{exposed_state: %{value: 9}}}] = barrier(source, worker)
-    assert :sys.get_state(app).pending_attachments == %{}
   end
 
-  test "indirect callback cycles time out and unwind without restarting controllers" do
+  test "manager detachment breaks indirect callback cycles without restarting controllers" do
     app = app()
-    a = Solve.controller_pid(app, :source)
-    b = Solve.controller_pid(app, :other)
+    a = Solve.TestRuntime.worker(app, :source)
+    b = Solve.TestRuntime.worker(app, :other)
     worker = worker()
     Solve.subscribe(app, :other, worker)
     caller = self()
@@ -705,67 +606,11 @@ defmodule Solve.UnsubscribeControllerTimeoutTest do
 
     assert_receive {:b_waiting, ^b}
     send(a, :begin_unsubscribe)
-    assert_receive {:cycle_unsubscribe, {:error, :timeout}}, 2_000
+    assert_receive {:cycle_unsubscribe, :ok}, 2_000
     assert_receive :cycle_finished, 1_000
     assert :ok = Solve.unsubscribe(app, :other, worker)
-    assert Solve.controller_pid(app, :source) == a
-    assert Solve.controller_pid(app, :other) == b
-  end
-end
-
-defmodule Solve.UnsubscribeRetryTest do
-  use ExUnit.Case, async: true
-  import Solve.UnsubscribeFixture
-
-  # Receipt only enqueues work. Wait for the drain turn too, so checking the
-  # token immediately after send cannot pass before the stale retry runs.
-  defp replay(app, worker, generation, token, attempt) do
-    send(app, {:retry_attachment, :source, worker, generation, token, attempt})
-    eventually(fn -> :queue.is_empty(:sys.get_state(app).retry_queue) end)
-  end
-
-  test "retry tokens prevent old work from acting on a new pending chain" do
-    app = app()
-    source = Solve.controller_pid(app, :source)
-    worker = worker()
-    key = {:source, worker}
-
-    suspended(source, fn ->
-      Solve.subscribe(app, :source, worker)
-      {generation, old_token} = :sys.get_state(app).pending_attachments[key]
-      assert {:error, :timeout} = Solve.unsubscribe(app, :source, worker)
-      refute Map.has_key?(:sys.get_state(app).pending_attachments, key)
-      replay(app, worker, generation, old_token, 1)
-      assert :sys.get_state(app).pending_attachments == %{}
-      Solve.subscribe(app, :source, worker)
-      {^generation, new_token} = :sys.get_state(app).pending_attachments[key]
-      assert new_token != old_token
-      replay(app, worker, generation, old_token, 3)
-      assert :sys.get_state(app).pending_attachments[key] == {generation, new_token}
-    end)
-
-    Solve.subscribe(app, :source, worker)
-    assert :sys.get_state(app).pending_attachments == %{}
-  end
-
-  test "subscriber death clears pending work and stale retries cannot reattach it" do
-    app = app()
-    source = Solve.controller_pid(app, :source)
-    worker = worker()
-
-    suspended(source, fn ->
-      Solve.subscribe(app, :source, worker)
-      {generation, token} = :sys.get_state(app).pending_attachments[{:source, worker}]
-      GenServer.stop(worker)
-      eventually(fn -> :sys.get_state(app).pending_attachments == %{} end)
-      replay(app, worker, generation, token, 1)
-      assert :sys.get_state(app).subscribers == %{}
-      assert :sys.get_state(app).subscriber_monitors == %{}
-    end)
-
-    eventually(fn ->
-      not Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, worker)
-    end)
+    assert Solve.TestRuntime.worker(app, :source) == a
+    assert Solve.TestRuntime.worker(app, :other) == b
   end
 end
 
@@ -776,19 +621,18 @@ defmodule Solve.UnsubscribeAppTimeoutTest do
   test "outer app timeout does not confirm logical removal or cancel the request" do
     app = app()
     worker = worker()
-    source = Solve.controller_pid(app, :source)
+    source = Solve.TestRuntime.worker(app, :source)
     Solve.subscribe(app, :source, worker)
 
     suspended(app, fn ->
       assert {:timeout, {GenServer, :call, [^app, {:unsubscribe, :source, ^worker}, 5_000]}} =
                catch_exit(Solve.unsubscribe(app, :source, worker))
 
-      assert MapSet.member?(:sys.get_state(app).subscribers.source, worker)
-      assert Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, worker)
+      assert MapSet.member?(Solve.TestRuntime.subscribers(app).source, worker)
     end)
 
-    Solve.controller_pid(app, :source)
-    refute Map.has_key?(:sys.get_state(app).subscribers, :source)
-    refute Map.has_key?(:sys.get_state(source).external_subscription_refs_by_pid, worker)
+    Solve.TestRuntime.worker(app, :source)
+    refute Map.has_key?(Solve.TestRuntime.subscribers(app), :source)
+    refute MapSet.member?(:sys.get_state(source).audience, worker)
   end
 end

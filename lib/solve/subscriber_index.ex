@@ -1,8 +1,7 @@
 defmodule Solve.SubscriberIndex do
   @moduledoc false
 
-  # Runtime keys are target atoms or {source, id}; controller keys are refs.
-  # None can be a MapSet, so the common single-key case needs no wrapper.
+  # Targets are atoms or {source, id}, never MapSets. A single target needs no wrapper.
   def put(monitors, index, pid, key) do
     monitors = Map.put_new_lazy(monitors, pid, fn -> Process.monitor(pid) end)
 

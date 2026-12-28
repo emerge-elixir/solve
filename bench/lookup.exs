@@ -1,6 +1,8 @@
 # Run with: mix run bench/lookup.exs
 # Local diagnostics, not CI thresholds. Each consumer owns a fresh Lookup cache.
 
+Code.require_file("../test/support/runtime_helper.exs", __DIR__)
+
 defmodule LookupBench.Row do
   use Solve.Controller, events: [:set]
   @impl true
@@ -46,7 +48,7 @@ defmodule LookupBench do
     end
   end
 
-  # Distinct local :via addresses resolving to the same coordinator.
+  # Distinct local :via addresses resolving to the same app directory.
   def whereis_name({app, _id}), do: app
 
   defp visibility(app, size, mode) do
@@ -81,7 +83,7 @@ defmodule LookupBench do
     {:ok, app} = LookupBench.App.start_link(name: nil, params: size)
 
     try do
-      fun.(app, Solve.controller_pid(app, {:rows, 1}))
+      fun.(app, Solve.TestRuntime.worker(app, {:rows, 1}))
     after
       GenServer.stop(app)
     end
@@ -132,16 +134,19 @@ defmodule LookupBench do
       end
     end
 
+    manager = Solve.TestRuntime.manager(app, :rows)
+
     queues =
       for value <- 1..count do
         Controller.dispatch(row, :set, value)
         # Barriers for the row and its publisher, not the two consumers.
-        :sys.get_state(row)
-        ^row = Solve.controller_pid(app, {:rows, 1})
+        :sys.statistics(row, :get)
+        :sys.statistics(manager, :get)
         {info(fast.pid, :message_queue_len), info(slow.pid, :message_queue_len)}
       end
 
     send(slow.pid, :drain)
+    ^row = Solve.TestRuntime.worker(app, {:rows, 1})
 
     {fast_lengths, slow_lengths} = Enum.unzip(queues)
 

@@ -129,6 +129,7 @@ defmodule Solve.AuditRegressionTest do
         controller!(
           name: :second,
           module: Probe,
+          start_timeout: 100,
           dependencies: [:first],
           params: fn %{app_params: params} -> Map.put(params, :name, :second) end
         )
@@ -145,7 +146,7 @@ defmodule Solve.AuditRegressionTest do
     app = start_app(Diamond)
     initial = Solve.subscribe_snapshot(app, :join)
     assert initial.exposed_state == %{value: 0}
-    set_and_wait(Solve.controller_pid(app, :root), 1)
+    set_and_wait(Solve.TestRuntime.worker(app, :root), 1)
 
     # The first branch changes the sum to 1; visiting the second changes it
     # again. Skipping the first loses a lifecycle event; skipping the second
@@ -162,38 +163,41 @@ defmodule Solve.AuditRegressionTest do
 
     assert initial.version < intermediate.version and intermediate.version < final.version
     assert initial.pid != intermediate.pid and intermediate.pid != final.pid
-    assert Solve.controller_pid(app, :join) == final.pid
+    assert Solve.TestRuntime.worker(app, :join) == final.pid
     assert Solve.subscribe(app, :join) == %{value: 2}
   end
 
   test "queued updates from replaced controllers cannot regress the graph" do
     app = start_app(Chain)
-    driver = Solve.controller_pid(app, :driver)
-    middle = Solve.controller_pid(app, :middle)
+    driver = Solve.TestRuntime.worker(app, :driver)
+    middle = Solve.TestRuntime.worker(app, :middle)
 
-    suspended(app, fn ->
+    suspended(Solve.TestRuntime.manager(app, :middle), fn ->
       set_and_wait(driver, 2)
+      :sys.get_state(Solve.TestRuntime.manager(app, :driver))
       set_and_wait(middle, 999)
     end)
 
-    eventually(fn -> Solve.controller_pid(app, :middle) != middle end)
+    Solve.TestRuntime.settle(app)
+    refute Solve.TestRuntime.worker(app, :middle) == middle
     assert Solve.subscribe(app, :middle) == %{value: 2}
     eventually(fn -> Solve.subscribe(app, :leaf) == %{value: 2} end)
   end
 
   test "rapid filter changes never expose an invalid collection or restart the dependent" do
     app = start_app(Items)
-    projection = Solve.controller_pid(app, :projection)
+    projection = Solve.TestRuntime.worker(app, :projection)
     monitor = Process.monitor(projection)
     original = Solve.subscribe(app, :projection)
-    child = Solve.controller_pid(app, {:items, 1})
+    child = Solve.TestRuntime.worker(app, {:items, 1})
 
-    suspended(app, fn ->
+    suspended(Solve.TestRuntime.manager(app, :items), fn ->
       set_and_wait(child, true)
       set_and_wait(child, false)
     end)
 
     eventually(fn -> Solve.subscribe(app, :items).items[1].value === false end)
+    Solve.TestRuntime.settle(app)
     assert Solve.subscribe(app, :projection) == original
     refute_receive {:DOWN, ^monitor, :process, ^projection, _}, 50
   end
@@ -201,7 +205,7 @@ defmodule Solve.AuditRegressionTest do
   @tag :capture_log
   test "a subscribe queued before target exit does not kill the app" do
     app = start_app(Chain)
-    child = Solve.controller_pid(app, :driver)
+    child = Solve.TestRuntime.worker(app, :driver)
     parent = self()
 
     suspended(app, fn ->
@@ -229,12 +233,12 @@ defmodule Solve.AuditRegressionTest do
     assert_receive {:subscription_result, result}, 2_000
     refute match?({:exit, _}, result)
     assert Process.alive?(app)
-    eventually(fn -> Solve.controller_pid(app, :driver) not in [nil, child] end)
+    eventually(fn -> Solve.TestRuntime.worker(app, :driver) not in [nil, child] end)
   end
 
   test "normal app shutdown owns and stops every controller" do
     app = start_app(Chain)
-    children = Enum.map([:driver, :middle, :leaf], &Solve.controller_pid(app, &1))
+    children = Enum.map([:driver, :middle, :leaf], &Solve.TestRuntime.worker(app, &1))
     monitors = Enum.map(children, &{Process.monitor(&1), &1})
     on_exit(fn -> Enum.each(children, &Process.exit(&1, :kill)) end)
     GenServer.stop(app)
@@ -250,10 +254,11 @@ defmodule Solve.AuditRegressionTest do
     assert Solve.Lookup.solve(name, :driver).value == 1
     GenServer.stop(first, :shutdown)
     second = start_app(Chain, name: name)
-    set_and_wait(Solve.controller_pid(second, :driver), 7)
+    set_and_wait(Solve.TestRuntime.worker(second, :driver), 7)
+    Solve.TestRuntime.settle(second)
     assert Solve.Lookup.solve(name, :driver).value == 7
     {pid, _} = Solve.Lookup.event(Solve.Lookup.solve(name, :driver), :set)
-    assert pid == Solve.controller_pid(second, :driver)
+    assert pid == Solve.TestRuntime.manager(second, :driver)
   end
 
   test "collection identity and membership use exact comparisons" do
@@ -274,16 +279,17 @@ defmodule Solve.AuditRegressionTest do
 
   test "collection subscriptions receive exact numeric value changes" do
     app = start_app(Items)
-    catalog = Solve.controller_pid(app, :catalog)
+    catalog = Solve.TestRuntime.worker(app, :catalog)
     set_and_wait(catalog, [{1, %{value: 1}}])
+    Solve.TestRuntime.settle(app)
     eventually(fn -> Solve.subscribe(app, :items).items[1].value === 1 end)
     flush_updates()
-    set_and_wait(Solve.controller_pid(app, {:items, 1}), 1.0)
+    set_and_wait(Solve.TestRuntime.worker(app, {:items, 1}), 1.0)
 
     assert_receive %Solve.Message{
                      payload: %Solve.Update{
                        controller_name: :items,
-                       exposed_state: %Collection{items: %{1 => %{value: value}}}
+                       exposed_state: {:item, 1, %{value: value}}
                      }
                    },
                    1_000
@@ -307,7 +313,7 @@ defmodule Solve.AuditRegressionTest do
     end
   end
 
-  test "warm singleton and collection lookups make no coordinator calls" do
+  test "warm singleton and collection lookups make no directory calls" do
     app = start_app(Items)
     Solve.Lookup.solve(app, :catalog)
     Solve.Lookup.collection(app, :items)
@@ -323,19 +329,19 @@ defmodule Solve.AuditRegressionTest do
     assert statistics[:messages_out] == 0
   end
 
-  test "collection-only lookup refreshes routing on same-value child replacement" do
+  test "collection-only lookup keeps its logical route on same-value child replacement" do
     app = start_app(Items)
     initial = Solve.Lookup.collection(app, :items)
-    {old, _} = Solve.Lookup.event(initial.items[1], :set)
-    set_and_wait(Solve.controller_pid(app, :catalog), [{1, %{value: false, token: :new}}])
+    old = Solve.Lookup.event(initial.items[1], :set)
+    previous = Solve.TestRuntime.worker(app, {:items, 1})
+    set_and_wait(Solve.TestRuntime.worker(app, :catalog), [{1, %{value: false, token: :new}}])
 
     assert_receive %Solve.Message{payload: %Solve.Update{controller_name: :items}} = update
     assert Solve.Lookup.handle_message(update) != %{}
     next = Solve.Lookup.collection(app, :items)
     assert Map.drop(next.items[1], [:events_]) == Map.drop(initial.items[1], [:events_])
-    {new, _} = Solve.Lookup.event(next.items[1], :set)
-    assert new != old
-    assert new == Solve.controller_pid(app, {:items, 1})
+    assert Solve.Lookup.event(next.items[1], :set) == old
+    refute previous == Solve.TestRuntime.worker(app, {:items, 1})
   end
 
   test "lookup rejects old versions and versionless overwrites of runtime refs" do
@@ -376,17 +382,27 @@ defmodule Solve.AuditRegressionTest do
     assert :sys.get_state(controller).dependencies.source == %{value: 3}
   end
 
-  test "slow live subscriptions return a cached value and attach without a restart" do
+  test "slow live subscriptions wait for the worker without blocking the manager or restarting" do
     app = start_app(Chain)
-    driver = Solve.controller_pid(app, :driver)
+    driver = Solve.TestRuntime.worker(app, :driver)
+    subscriber = self()
 
-    suspended(driver, fn ->
-      assert Solve.subscribe(app, :driver) == %{value: 1}
-      assert Solve.controller_pid(app, :driver) == driver
-      assert :sys.get_state(app).restart_history == %{}
-    end)
+    task =
+      suspended(driver, fn ->
+        task = Task.async(fn -> Solve.subscribe(app, :driver, subscriber) end)
 
-    eventually(fn -> :sys.get_state(app).pending_attachments == %{} end)
+        eventually(fn ->
+          Solve.TestRuntime.subscribers(app)[:driver] == MapSet.new([subscriber])
+        end)
+
+        assert Task.yield(task, 0) == nil
+        assert Solve.TestRuntime.worker(app, :driver) == driver
+        assert Solve.TestRuntime.state(app, :driver).restart_history == %{}
+        task
+      end)
+
+    assert Task.await(task) == %{value: 1}
+
     flush_updates()
     set_and_wait(driver, 2)
 
@@ -398,8 +414,8 @@ defmodule Solve.AuditRegressionTest do
   @tag :capture_log
   test "forced app death cleans up an unresponsive child through its supervisor" do
     app = start_app(Chain)
-    supervisor = :sys.get_state(app).supervisor
-    driver = Solve.controller_pid(app, :driver)
+    supervisor = Solve.TestRuntime.manager(app, :driver)
+    driver = Solve.TestRuntime.worker(app, :driver)
     child_ref = Process.monitor(driver)
     supervisor_ref = Process.monitor(supervisor)
     :sys.suspend(driver)
@@ -410,7 +426,7 @@ defmodule Solve.AuditRegressionTest do
 
   test "collection churn retains only live targets and requested subscriptions" do
     app = start_app(Items)
-    catalog = Solve.controller_pid(app, :catalog)
+    catalog = Solve.TestRuntime.worker(app, :catalog)
     assert Solve.subscribe(app, {:items, :future}) == nil
 
     for id <- 1..1_000 do
@@ -420,12 +436,21 @@ defmodule Solve.AuditRegressionTest do
 
     set_and_wait(catalog, [])
     eventually(fn -> Solve.subscribe(app, :items).ids == [] end)
-    state = :sys.get_state(app)
-    assert map_size(state.targets) == 2
-    assert map_size(state.target_by_monitor) == 2
+    Solve.TestRuntime.settle(app)
+    state = Solve.TestRuntime.state(app, :items)
+    assert state.targets == %{}
+    assert state.workers == %{}
     assert state.restart_history == %{}
-    assert state.pending_attachments == %{}
     assert Map.keys(state.subscribers) |> Enum.sort() == [:items, {:items, :future}]
+    assert :ets.info(state.stream.table, :size) == 2
+
+    # The guard consumes worker DOWNs independently of manager settlement.
+    # Only the permanent catalog and projection should still be registered.
+    {guard, table} = :sys.get_state(app).lifetime
+    projection = Solve.TestRuntime.worker(app, :projection)
+    eventually(fn -> :ets.info(table, :size) == 2 end)
+    assert {:monitors, monitors} = Process.info(guard, :monitors)
+    assert Enum.sort(monitors) == Enum.sort([{:process, catalog}, {:process, projection}])
 
     set_and_wait(catalog, [{:future, %{value: true}}])
 
@@ -446,48 +471,49 @@ defmodule Solve.AuditRegressionTest do
 
     Solve.subscribe(app, {:items, :missing}, subscriber)
     send(subscriber, :stop)
-    eventually(fn -> :sys.get_state(app).subscribers == %{} end)
-    assert :sys.get_state(app).subscriber_monitors == %{}
+    eventually(fn -> Solve.TestRuntime.subscribers(app) == %{} end)
+    assert Solve.TestRuntime.state(app, :items).subscriber_monitors == %{}
   end
 
   @tag :capture_log
   test "recent restart history survives target removal and expires while idle" do
     app = start_app(Items)
-    child = Solve.controller_pid(app, {:items, 1})
+    child = Solve.TestRuntime.worker(app, {:items, 1})
     Process.exit(child, :kill)
-    eventually(fn -> Solve.controller_pid(app, {:items, 1}) not in [nil, child] end)
-    set_and_wait(Solve.controller_pid(app, :catalog), [])
+    eventually(fn -> Solve.TestRuntime.worker(app, {:items, 1}) not in [nil, child] end)
+    set_and_wait(Solve.TestRuntime.worker(app, :catalog), [])
     eventually(fn -> Solve.subscribe(app, :items).ids == [] end)
-    state = :sys.get_state(app)
+    manager = Solve.TestRuntime.manager(app, :items)
+    state = :sys.get_state(manager)
     assert length(state.restart_history[{:items, 1}]) == 1
     assert is_reference(state.restart_timer)
 
     # Age only timestamps, then exercise the same callback used by the idle timer.
-    :sys.replace_state(app, fn state ->
+    :sys.replace_state(manager, fn state ->
       put_in(state.restart_history[{:items, 1}], [System.monotonic_time(:millisecond) - 5_001])
     end)
 
-    send(app, :prune_restart_history)
-    assert :sys.get_state(app).restart_history == %{}
+    send(manager, :prune_restart_history)
+    assert :sys.get_state(manager).restart_history == %{}
   end
 
   @tag :capture_log
   test "removing and recreating a collection ID cannot evade its restart budget" do
     app = start_app(Items)
     ref = Process.monitor(app)
-    catalog = Solve.controller_pid(app, :catalog)
+    catalog = Solve.TestRuntime.worker(app, :catalog)
 
     for _ <- 1..3 do
-      child = Solve.controller_pid(app, {:items, 1})
+      child = Solve.TestRuntime.worker(app, {:items, 1})
       Process.exit(child, :kill)
-      eventually(fn -> Solve.controller_pid(app, {:items, 1}) not in [nil, child] end)
+      eventually(fn -> Solve.TestRuntime.worker(app, {:items, 1}) not in [nil, child] end)
       set_and_wait(catalog, [])
       eventually(fn -> Solve.subscribe(app, :items).ids == [] end)
       set_and_wait(catalog, [{1, %{value: false}}])
-      eventually(fn -> is_pid(Solve.controller_pid(app, {:items, 1})) end)
+      eventually(fn -> is_pid(Solve.TestRuntime.worker(app, {:items, 1})) end)
     end
 
-    Process.exit(Solve.controller_pid(app, {:items, 1}), :kill)
+    Process.exit(Solve.TestRuntime.worker(app, {:items, 1}), :kill)
 
     assert_receive {:DOWN, ^ref, :process, ^app,
                     {:controller_restart_limit_exceeded, {:items, 1}, :killed}},
@@ -558,7 +584,8 @@ defmodule Solve.AuditRegressionTest do
     eventually(fn -> not Process.alive?(first) and not Process.alive?(supervisor) end)
 
     for _ <- 1..4 do
-      assert_receive {:probe_started, :second, failed, ^supervisor}
+      assert_receive {:probe_started, :second, failed, second_manager}
+      refute Process.alive?(second_manager)
       refute Process.alive?(failed)
     end
   end
@@ -573,20 +600,20 @@ defmodule Solve.AuditRegressionTest do
 
       Startup.start_link(
         name: name,
-        controller_start_timeout: 100,
         params: %{test_pid: parent, mode: :hang}
       )
     end)
 
     assert_receive {:probe_started, :first, first, supervisor}
-    assert_receive {:probe_started, :second, second, ^supervisor}
+    assert_receive {:probe_started, :second, second, second_manager}
+    refute second_manager == supervisor
     owner = Process.whereis(name)
     assert is_pid(owner)
     ref = Process.monitor(supervisor)
     Process.exit(owner, :kill)
     assert_receive {:DOWN, ^ref, :process, ^supervisor, _}, 2_000
     refute Process.alive?(first)
-    refute Process.alive?(second)
+    eventually(fn -> not Process.alive?(second_manager) and not Process.alive?(second) end)
   end
 
   test "lookup monitor forwarding and cleanup discard retired refs only" do
@@ -629,23 +656,25 @@ defmodule Solve.AuditRegressionTest do
   test "mixed replacement, filtering, subscriptions and named restart converge without leaks" do
     name = __MODULE__.Stress
     app = start_app(Items, name: name)
-    catalog = Solve.controller_pid(app, :catalog)
+    catalog = Solve.TestRuntime.worker(app, :catalog)
     identity = Solve.subscribe(app, :projection).identity
     Solve.Lookup.collection(name, :items)
     Solve.Lookup.solve(name, {:items, 1})
 
     for step <- 1..20 do
-      old_child = Solve.controller_pid(app, {:items, 1})
+      old_child = Solve.TestRuntime.worker(app, {:items, 1})
       value = rem(step, 2) == 0
       entries = [{1, %{value: value, token: step}}, {step + 1, %{value: false}}]
 
-      suspended(app, fn ->
+      suspended(Solve.TestRuntime.manager(app, :items), fn ->
         set_and_wait(catalog, entries)
+        :sys.get_state(Solve.TestRuntime.manager(app, :catalog))
         set_and_wait(old_child, :obsolete)
       end)
 
-      eventually(fn -> Solve.controller_pid(app, {:items, 1}) != old_child end)
-      eventually(fn -> Solve.subscribe(app, :items).items[1].value === value end)
+      eventually(fn -> Solve.TestRuntime.worker(app, {:items, 1}) != old_child end)
+      Solve.TestRuntime.settle(app)
+      assert Solve.subscribe(app, :items).items[1].value === value
 
       eventually(fn ->
         Solve.subscribe(app, :projection).values == if(value, do: [true], else: [])
@@ -655,11 +684,11 @@ defmodule Solve.AuditRegressionTest do
       assert Solve.Lookup.collection(name, :items).ids == [1, step + 1]
       assert Solve.Lookup.solve(name, {:items, 1}).value === value
       assert Solve.subscribe(app, :projection).identity == identity
-      assert map_size(:sys.get_state(app).targets) == 4
+      assert map_size(Solve.TestRuntime.targets(app)) == 4
     end
 
     old_update = Solve.subscribe_snapshot(app, {:items, 1})
-    children = Enum.map(:sys.get_state(app).targets, fn {_, record} -> record.pid end)
+    children = Enum.map(Solve.TestRuntime.targets(app), fn {_, record} -> record.pid end)
     GenServer.stop(app)
     assert Enum.all?(children, &(not Process.alive?(&1)))
     replacement = start_app(Items, name: name)
@@ -667,8 +696,11 @@ defmodule Solve.AuditRegressionTest do
     assert Solve.Lookup.handle_message(Solve.Update.message(old_update)) == %{}
     assert Solve.Lookup.solve(name, {:items, 1}).value == false
 
+    {manager, 1, ref} = Solve.subscribe_snapshot(replacement, {:items, 1}).event_route
+    assert manager == Solve.TestRuntime.manager(replacement, :items)
+
     assert Solve.Lookup.event(Solve.Lookup.solve(name, {:items, 1}), :set) ==
-             {Solve.controller_pid(replacement, {:items, 1}), {:solve_event, :set}}
+             {manager, {:solve_event, {1, ref, :set}}}
   end
 
   defp consume_lookup_updates do
@@ -701,7 +733,7 @@ defmodule Solve.AuditRegressionTest do
 
   defp set_and_wait(pid, value) do
     Solve.Controller.dispatch(pid, :set, value)
-    Solve.Controller.subscribe(pid)
+    :sys.get_state(pid)
   end
 
   defp suspended(pid, fun) do

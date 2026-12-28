@@ -1,6 +1,8 @@
 # Run with: mix run bench/runtime.exs
 # Timings are diagnostics, not CI thresholds. See bench/lookup.exs for bursts.
 
+Code.require_file("../test/support/runtime_helper.exs", __DIR__)
+
 defmodule SolveBench.Item do
   use Solve.Controller, events: [:set]
   @impl true
@@ -131,7 +133,8 @@ defmodule SolveBench do
     {startup_us, {:ok, app}} = :timer.tc(module, :start_link, [[name: nil, params: config]])
 
     try do
-      driver = {target, Solve.controller_pid(app, target)}
+      pid = Solve.TestRuntime.worker(app, target)
+      driver = {pid, :sys.get_state(app).managers}
 
       sums =
         for name <- Enum.take([:sum1, :sum2, :sum3, :sum4], fanout),
@@ -155,12 +158,13 @@ defmodule SolveBench do
         scenario: config,
         startup_us: startup_us,
         warm_100_reads_us: warm_us,
-        warm_coordinator_calls: stats[:messages_in],
+        warm_directory_calls: stats[:messages_in],
         owner_heap_words_after_gc: info(self(), :total_heap_size),
         owner_queue_max_observed: Enum.max_by(samples, & &1.queued).queued,
         percentiles: summarize(samples)
       }
 
+      ^pid = Solve.TestRuntime.worker(app, target)
       :ok = Lookup.unsubscribe(app, :items)
       for sum <- sums, do: :ok = Solve.unsubscribe(app, sum.controller_name)
       0 = map_size(Lookup.Recovery.bindings())
@@ -173,9 +177,10 @@ defmodule SolveBench do
 
   # Arrival times share a dispatch origin. Hold the collection message until all
   # sums arrive, so Lookup work cannot delay observing dependent convergence.
-  defp sample(app, {target, driver}, sums, config, n) do
+  defp sample(app, {driver, managers}, sums, config, n) do
     expected = expected_exposure(config, n)
     before_app = info(app, :reductions)
+    before_managers = Enum.sum_by(managers, &info(&1, :reductions))
     before_driver = info(driver, :reductions)
     before_sums = sum_reductions(sums)
     start = now()
@@ -192,16 +197,15 @@ defmodule SolveBench do
     end
 
     converged = now()
-    # On a tick the sums may hear from the driver before the app does. Wait
-    # for the end of its broadcast before fencing the coordinator. Reported
-    # reductions include the barriers but neither arrival timer does.
-    if is_nil(message), do: :sys.statistics(driver, :get)
-    ^driver = Solve.controller_pid(app, target)
+    # Fence after the timed observations. Include barriers in reductions.
+    for manager <- managers, do: :sys.statistics(manager, :get)
+    :sys.statistics(app, :get)
 
     metrics = %{
       queued: queued,
       convergence_us: converged - start,
-      coordinator_reductions: info(app, :reductions) - before_app,
+      directory_reductions: info(app, :reductions) - before_app,
+      manager_reductions: Enum.sum_by(managers, &info(&1, :reductions)) - before_managers,
       driver_reductions: info(driver, :reductions) - before_driver,
       dependents_reductions: sum_reductions(sums) - before_sums
     }

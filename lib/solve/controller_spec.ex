@@ -3,6 +3,8 @@ defmodule Solve.ControllerSpec do
   Controller specification used by `Solve` init and dependency validation.
   """
 
+  @default_timeout 5_000
+
   @type name :: atom()
   @type variant :: :singleton | :collection
   @type collection_binding :: {:solve_collection_binding, atom(), nil | function()}
@@ -15,13 +17,15 @@ defmodule Solve.ControllerSpec do
   @type dependency_spec :: atom() | {atom(), atom() | collection_binding()}
   @type collect_context :: %{dependencies: map(), app_params: term()}
   @type collected_item_opts :: keyword()
-  @type collect_result :: [{Solve.Collection.id(), collected_item_opts()}]
+  @type collect_result :: [{Solve.Collection.id(), term()}]
   @type collect_fun :: (collect_context() -> collect_result())
 
   @type t :: %__MODULE__{
           name: name(),
           module: module(),
           variant: variant(),
+          start_timeout: pos_integer(),
+          stop_timeout: pos_integer(),
           params: term(),
           dependencies: [name()],
           dependency_bindings: [dependency_binding()],
@@ -34,6 +38,8 @@ defmodule Solve.ControllerSpec do
     :name,
     :module,
     variant: :singleton,
+    start_timeout: @default_timeout,
+    stop_timeout: @default_timeout,
     dependencies: [],
     dependency_bindings: [],
     params: &__MODULE__.default_params/1,
@@ -41,6 +47,20 @@ defmodule Solve.ControllerSpec do
     callbacks: %{}
   ]
 
+  @doc """
+  Declares a controller in the application graph.
+
+  `:start_timeout` limits each initialization attempt. `:stop_timeout` limits
+  how long a retiring worker can drain previously accepted work before it is
+  killed. Both are positive integers in milliseconds and default to 5,000.
+  For collections these limits apply separately to each item. Set them here,
+  not in `:params` or the options returned by `:collect`.
+
+  `:collect` returns ordered `{id, params}` or `{id, [params: params,
+  callbacks: callbacks]}` pairs. Keyword lists are interpreted as options;
+  wrap keyword-list params in `[params: params]`. IDs must be unique, even
+  for entries with falsy params.
+  """
   @spec controller!(keyword()) :: t()
   def controller!(opts) when is_list(opts), do: struct!(__MODULE__, opts)
 
@@ -54,9 +74,9 @@ defmodule Solve.ControllerSpec do
   @doc """
   Binds a filtered collection snapshot.
 
-  The predicate must return a deterministic result for an ID and exposed value.
-  Projections can be reused within one reconciliation; do not depend on how many
-  times the predicate is invoked. Filters are not evaluated for literal inactive params.
+  The predicate receives the ID and exposed value. Keep it deterministic and
+  free of side effects: it can run for every row, even when a different
+  dependency changes. Filters are not evaluated for literal inactive params.
   """
   @spec collection(atom(), (Solve.Collection.id(), map() -> boolean())) :: collection_binding()
   def collection(source, filter) when is_atom(source),
@@ -84,9 +104,17 @@ defmodule Solve.ControllerSpec do
 
   @spec validate(term()) :: {:ok, t()} | {:error, term()}
   def validate(%__MODULE__{} = controller_spec) do
+    # Struct literals compiled before the timeout fields were added lack both keys.
+    controller_spec =
+      controller_spec
+      |> Map.put_new(:start_timeout, @default_timeout)
+      |> Map.put_new(:stop_timeout, @default_timeout)
+
     with :ok <- validate_name(controller_spec.name),
          :ok <- validate_module(controller_spec.name, controller_spec.module),
          :ok <- validate_variant(controller_spec.name, controller_spec.variant),
+         :ok <- validate_timeout(controller_spec, :start_timeout),
+         :ok <- validate_timeout(controller_spec, :stop_timeout),
          {:ok, dependencies, dependency_bindings} <-
            validate_or_normalize_dependencies(controller_spec),
          :ok <- validate_params(controller_spec.name, controller_spec.params),
@@ -116,6 +144,13 @@ defmodule Solve.ControllerSpec do
 
   defp validate_variant(_name, variant) when variant in [:singleton, :collection], do: :ok
   defp validate_variant(name, variant), do: {:error, {:invalid_variant, name, variant}}
+
+  defp validate_timeout(spec, key) do
+    case Map.fetch!(spec, key) do
+      ms when is_integer(ms) and ms > 0 -> :ok
+      value -> {:error, {:invalid_timeout, spec.name, key, value}}
+    end
+  end
 
   defp validate_params(_name, params) when is_function(params, 1), do: :ok
   defp validate_params(_name, params) when not is_function(params), do: :ok

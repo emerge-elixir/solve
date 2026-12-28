@@ -64,7 +64,7 @@ defmodule Solve.ControllerDepsChangeTest do
       assert_receive {:init, ^pid, ^dependencies, ^params}
       assert_receive {:deps_changed, ^pid, 0, ^dependencies, ^params, :app}
       assert_receive {:expose, ^pid, 1, ^dependencies, nil}
-      assert Controller.subscribe(pid) == %{calls: 1, dependencies: dependencies}
+      assert :sys.get_state(pid).exposed_state == %{calls: 1, dependencies: dependencies}
       assert :sys.get_state(pid).revision == 0
     end
   end
@@ -73,48 +73,44 @@ defmodule Solve.ControllerDepsChangeTest do
     pid = probe(%{source: nil, other: %{value: 7}})
     send(pid, DependencyUpdate.replace(:app, :source, %{value: 2}))
     expected = %{source: %{value: 2}, other: %{value: 7}}
-    assert Controller.subscribe(pid) == %{calls: 2, dependencies: expected}
+    assert :sys.get_state(pid).exposed_state == %{calls: 2, dependencies: expected}
     assert_receive {:deps_changed, ^pid, 1, ^expected, _, :app}
     assert_receive {:expose, ^pid, 2, ^expected, nil}
     Controller.dispatch(pid, :report)
     assert_receive {:reported_state, 2}
     send(pid, DependencyUpdate.replace(:app, :source, %{value: 3}))
-    assert Controller.subscribe(pid).calls == 3
+    assert :sys.get_state(pid).exposed_state.calls == 3
     assert_receive {:deps_changed, ^pid, 2, _, _, :app}
     refute_received {:init, ^pid, _, _}
   end
 
-  test "private state changes persist without changing exposed revision or notifying subscribers" do
+  test "private state changes persist without changing the exposed revision" do
     pid = probe(%{source: nil}, %{stable: true})
-    assert Controller.subscribe(pid) == %{visible: :constant}
+    assert :sys.get_state(pid).exposed_state == %{visible: :constant}
     send(pid, DependencyUpdate.replace(:app, :source, %{value: 1}))
-    assert Controller.subscribe(pid) == %{visible: :constant}
+    assert :sys.get_state(pid).exposed_state == %{visible: :constant}
     assert :sys.get_state(pid).revision == 0
     Controller.dispatch(pid, :report)
     assert_receive {:reported_state, 2}
-    refute_received %Message{type: :update}
   end
 
   test "the optional identity default preserves existing controllers and user state may be a tuple" do
     plain = start_controller(Default)
-    assert Controller.subscribe(plain) == %{value: 1}
+    assert :sys.get_state(plain).exposed_state == %{value: 1}
     send(plain, DependencyUpdate.replace(:app, :source, %{value: 2}))
-    assert Controller.subscribe(plain) == %{value: 1}
+    assert :sys.get_state(plain).exposed_state == %{value: 1}
     tuple = start_controller(TupleState)
-    assert Controller.subscribe(tuple) == %{calls: 1}
+    assert :sys.get_state(tuple).exposed_state == %{calls: 1}
     send(tuple, DependencyUpdate.replace(:app, :source, %{value: 2}))
-    assert Controller.subscribe(tuple) == %{calls: 2}
+    assert :sys.get_state(tuple).exposed_state == %{calls: 2}
   end
 
-  test "events, external messages, callback updates and subscriptions do not rerun the hook" do
+  test "events, external messages and callback updates do not rerun the hook" do
     pid = probe(%{source: nil})
-    Controller.subscribe(pid)
     Controller.dispatch(pid, :report)
     send(pid, :external)
     Controller.update_callbacks(pid, %{other: :callback})
-    Controller.subscribe_snapshot(pid, self())
-    Controller.subscribe_dependency(pid, self(), :aliased)
-    assert Controller.subscribe(pid).calls == 1
+    assert :sys.get_state(pid).exposed_state.calls == 1
     assert_receive {:reported_state, 1}
     assert_receive {:reported_state, 1}
     refute_received {:deps_changed, ^pid, _, _, _, _}
@@ -125,7 +121,7 @@ defmodule Solve.ControllerDepsChangeTest do
       probe(%{source: %{value: 1}}, %{}, generation: 10, dependency_versions: %{source: {4, 1}})
 
     send(pid, DependencyUpdate.replace(:app, :source, %{value: 1}, {5, 0}))
-    assert Controller.subscribe(pid).calls == 1
+    assert :sys.get_state(pid).exposed_state.calls == 1
     assert :sys.get_state(pid).dependency_versions.source == {5, 0}
     assert_receive {:expose, ^pid, 1, _, nil}
     refute_received {:deps_changed, ^pid, _, _, _, _}
@@ -136,12 +132,12 @@ defmodule Solve.ControllerDepsChangeTest do
 
     send(pid, DependencyUpdate.replace(:other_app, :source, %{value: 999}, {6, 0}))
     send(pid, Message.update(:app, :source, %{value: 999}))
-    assert Controller.subscribe(pid) == %{calls: 1, dependencies: %{source: %{value: 1}}}
+    assert :sys.get_state(pid).exposed_state == %{calls: 1, dependencies: %{source: %{value: 1}}}
     refute_received {:deps_changed, ^pid, _, _, _, _}
     refute_received {:expose, ^pid, _, _, _}
 
     send(pid, DependencyUpdate.replace(:app, :source, %{value: 2}, {5, 1}))
-    assert Controller.subscribe(pid).calls == 2
+    assert :sys.get_state(pid).exposed_state.calls == 2
     assert_receive {:deps_changed, ^pid, 1, %{source: %{value: 2}}, _, :app}
   end
 
@@ -150,22 +146,22 @@ defmodule Solve.ControllerDepsChangeTest do
 
     for {value, calls} <- [{nil, 2}, {%{value: 1}, 3}, {%{value: 1.0}, 4}, {nil, 5}] do
       send(pid, DependencyUpdate.replace(:app, :source, value))
-      assert Controller.subscribe(pid) === %{calls: calls, dependencies: %{source: value}}
+      assert :sys.get_state(pid).exposed_state === %{calls: calls, dependencies: %{source: value}}
       assert_receive {:deps_changed, ^pid, _, %{source: ^value}, _, :app}
     end
 
     send(pid, DependencyUpdate.replace(:app, :source, nil))
-    assert Controller.subscribe(pid).calls == 5
+    assert :sys.get_state(pid).exposed_state.calls == 5
     refute_received {:deps_changed, ^pid, _, _, _, _}
   end
 
   test "legacy standalone updates use the same hook and ignore equal values" do
     pid = probe(%{source: nil})
     send(pid, Message.update(:app, :source, %{value: 42}))
-    assert Controller.subscribe(pid).calls == 2
+    assert :sys.get_state(pid).exposed_state.calls == 2
     assert_receive {:deps_changed, ^pid, 1, %{source: %{value: 42}}, _, :app}
     send(pid, Message.update(:app, :source, %{value: 42}))
-    assert Controller.subscribe(pid).calls == 2
+    assert :sys.get_state(pid).exposed_state.calls == 2
     refute_received {:deps_changed, ^pid, _, _, _, _}
   end
 
@@ -182,7 +178,12 @@ defmodule Solve.ControllerDepsChangeTest do
           {DependencyUpdate.collection_delete(:app, :columns, 2), one, 5}
         ] do
       send(pid, update)
-      assert Controller.subscribe(pid) == %{calls: calls, dependencies: %{columns: expected}}
+
+      assert :sys.get_state(pid).exposed_state == %{
+               calls: calls,
+               dependencies: %{columns: expected}
+             }
+
       assert_receive {:deps_changed, ^pid, _, %{columns: ^expected}, _, :app}
     end
 
@@ -194,7 +195,7 @@ defmodule Solve.ControllerDepsChangeTest do
         ],
         do: send(pid, update)
 
-    assert Controller.subscribe(pid).calls == 5
+    assert :sys.get_state(pid).exposed_state.calls == 5
     refute_received {:deps_changed, ^pid, _, _, _, _}
   end
 
@@ -205,7 +206,7 @@ defmodule Solve.ControllerDepsChangeTest do
     assert_receive {:deps_changed, ^pid, 0, %{}, ^params, :app}
     assert_receive {:expose, ^pid, 1, %{}, :outside_hook}
     send(pid, DependencyUpdate.replace(:app, :source, %{value: 1}))
-    assert Controller.subscribe(pid).calls == 2
+    assert :sys.get_state(pid).exposed_state.calls == 2
     assert_receive {:deps_changed, ^pid, 1, _, ^params, :app}
     assert_receive {:expose, ^pid, 2, _, :outside_hook}
   end
@@ -230,12 +231,10 @@ defmodule Solve.ControllerDepsChangeTest do
   @tag :capture_log
   test "a failing update hook stops a standalone controller without exposing a partial result" do
     pid = probe(%{source: nil})
-    Controller.subscribe(pid)
     ref = Process.monitor(pid)
     send(pid, DependencyUpdate.replace(:app, :source, :crash))
     assert_receive {:DOWN, ^ref, :process, ^pid, _}
     refute_received {:expose, ^pid, _, _, _}
-    refute_received %Message{type: :update}
   end
 
   test "deps_changed is a lifecycle callback, not a declared event" do

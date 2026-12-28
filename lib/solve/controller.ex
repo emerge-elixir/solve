@@ -5,21 +5,22 @@ defmodule Solve.Controller do
   state. Each controller has its own internal state, and each controller has read access
   to the exposed state of its dependencies.
 
-  Controllers are implemented as `GenServer`s.
+  Controllers run in independent `GenServer` processes. Implement the Solve
+  callbacks below. The app does not call a controller's custom `start_link/1`.
+  GenServer lifecycle overrides are not part of the controller API.
 
   ## Responsibilities
 
   - Manage internal user state
   - Handle UI events
   - Refresh cached dependency state when dependencies change
-  - Track observers (both UIs and other controllers)
-  - Send state updates directly to observers
-  - Monitor observer processes and clean them up
+  - Publish changes to the exposed state
 
-  ## Direct Communication
+  ## Subscriptions
 
-  Controllers communicate directly with subscribers using `%Solve.Message{}` envelopes
-  with `%Solve.Update{}` payloads.
+  Use `Solve.subscribe/2` or `Solve.Lookup` with a controller name or a
+  `{collection, id}` target. The manager tracks interest across worker
+  lifetimes. Workers publish directly, but cannot be subscribed to by PID.
 
   ## Example Controller
 
@@ -92,12 +93,13 @@ defmodule Solve.Controller do
 
   ## Params and Callbacks
 
-  `init_params` can have any shape, but it must be truthy. If it is `nil` or `false`, the
-  controller stops with `{:invalid_init_params, controller_name, value}`.
+  In a graph, `nil` and `false` params keep the controller off. Any truthy
+  value starts it. Equal params (`==`) retain its state. A standalone start
+  with falsy params fails with `{:invalid_init_params, controller_name, value}`.
 
-  `callbacks` is a plain map passed only to declared event handlers. Event handlers can be
-  defined with arity `1` through `5`, and Solve passes the leading runtime inputs the handler
-  asks for:
+  `callbacks` is a map available to event handlers and Solve-style `handle_info`.
+  Event handlers can have arity `1` through `5`. Solve passes the leading
+  runtime inputs the handler asks for:
 
       event_name(event_payload)
       event_name(event_payload, state)
@@ -107,18 +109,14 @@ defmodule Solve.Controller do
 
   Declaring the same event at multiple arities is a compile error.
 
-  Senders can append a runtime payload to a direct event binding returned by
+  Senders can append a runtime payload to an event binding returned by
   `Solve.Lookup.event/2` or `Solve.Lookup.event/3`. With no fixed argument, the
   handler receives the runtime payload. With both a fixed argument and a runtime
   payload, it receives `{argument, payload}` as its first input; the remaining
   inputs (state, dependencies, callbacks and init params) are unchanged. Without
   an appended payload, a fixed argument is delivered unchanged.
 
-  ## Subscription Helpers
-
-  - `subscribe(controller, subscriber \\ self())` registers the subscriber and returns the
-    current exposed state synchronously.
-  - `dispatch(controller, event, payload \\ %{})` sends an event to the controller.
+  ## Messages and dispatch
 
   Controllers can also define a Solve-style `handle_info` callback to react to non-Solve
   messages such as PubSub notifications, timer messages, or process monitors set up in
@@ -144,7 +142,6 @@ defmodule Solve.Controller do
   - `{:solve_event, event, argument, payload}` (delivers `{argument, payload}`)
   - `%Solve.Message{}`
   - `%Solve.DependencyUpdate{}`
-  - subscriber monitor `{:DOWN, ref, :process, pid, reason}` messages owned by Solve
 
   ## Exposed State
 
@@ -161,7 +158,6 @@ defmodule Solve.Controller do
   require Logger
   alias Solve.Collection
   alias Solve.DependencyUpdate
-  alias Solve.SubscriberIndex
   alias Solve.Update
 
   @genserver_start_options [:name, :timeout, :debug, :spawn_opt, :hibernate_after]
@@ -170,7 +166,6 @@ defmodule Solve.Controller do
   @type dependencies :: %{optional(atom()) => map() | Collection.t(map()) | nil}
   @type callbacks :: map()
   @type init_params :: any()
-  @type dependency_encoder :: (map() -> term())
 
   @doc """
   Initializes the controller user state.
@@ -234,56 +229,11 @@ defmodule Solve.Controller do
       @impl GenServer
       def init(opts), do: Solve.Controller.__init__(__MODULE__, opts)
 
+      # Reject obsolete calls without letting an old client crash a worker.
       @impl GenServer
-      def handle_call({op, subscriber}, _from, server_state)
-          when op in [:subscribe, :subscribe_snapshot] and subscriber == self() do
-        {:reply, {:error, :reentrant_subscribe}, server_state}
-      end
-
-      def handle_call({op, subscriber, _}, _from, server_state)
-          when op in [:subscribe_with, :subscribe_dependency] and subscriber == self() do
-        {:reply, {:error, :reentrant_subscribe}, server_state}
-      end
-
-      def handle_call({:subscribe_dependency, {subscriber, _ref}, _}, _from, server_state)
-          when subscriber == self() do
-        {:reply, {:error, :reentrant_subscribe}, server_state}
-      end
-
-      def handle_call({:subscribe, subscriber}, _from, server_state) do
-        Solve.Controller.__handle_subscribe__(subscriber, server_state)
-      end
-
-      def handle_call({:subscribe_snapshot, subscriber}, _from, server_state) do
-        {:reply, _value, server_state} =
-          Solve.Controller.__handle_subscribe__(subscriber, server_state)
-
-        {:reply, Solve.Controller.__snapshot__(server_state), server_state}
-      end
-
-      def handle_call({:subscribe_dependency, subscriber, key}, _from, server_state) do
-        Solve.Controller.__handle_dependency_subscribe__(subscriber, key, server_state)
-      end
+      def handle_call(_request, _from, state), do: {:reply, {:error, :unsupported_call}, state}
 
       @impl GenServer
-      def handle_call({:subscribe_with, subscriber, encoder}, _from, server_state) do
-        Solve.Controller.__handle_subscribe_with__(subscriber, encoder, server_state)
-      end
-
-      @impl GenServer
-      def handle_call({:unsubscribe, subscription_ref}, _from, server_state) do
-        Solve.Controller.__handle_unsubscribe__(subscription_ref, server_state)
-      end
-
-      def handle_call({:unsubscribe_external, subscriber}, _from, server_state) do
-        Solve.Controller.__handle_external_unsubscribe__(subscriber, server_state)
-      end
-
-      @impl GenServer
-      def handle_cast({:confirm_dependency, target, ref}, server_state) do
-        Solve.Controller.__confirm_dependency__(target, ref, server_state)
-      end
-
       def handle_cast({:update_callbacks, callbacks}, server_state) do
         Solve.Controller.__handle_callbacks_update__(callbacks, server_state)
       end
@@ -295,7 +245,7 @@ defmodule Solve.Controller do
 
       def handle_info(_message, state), do: state
 
-      defoverridable expose: 3, deps_changed: 3, handle_info: 2
+      defoverridable expose: 3, deps_changed: 3, handle_call: 3, handle_info: 2
       @on_definition Solve.Controller
     end
   end
@@ -446,16 +396,7 @@ defmodule Solve.Controller do
   def __handle_info__(%DependencyUpdate{} = update, state, _fallback),
     do: __handle_dependency_update_message__(update, state)
 
-  def __handle_info__({:DOWN, ref, :process, subscriber, _reason} = message, state, fallback)
-      when is_reference(ref) and is_pid(subscriber) do
-    if __subscriber_monitor_match__?(ref, subscriber, state),
-      do: __handle_subscriber_down__(subscriber, state),
-      else: fallback_info(message, state, fallback)
-  end
-
-  def __handle_info__(message, state, fallback), do: fallback_info(message, state, fallback)
-
-  defp fallback_info(message, state, fallback) do
+  def __handle_info__(message, state, fallback) do
     __handle_fallback_info__(
       message,
       state.module,
@@ -466,7 +407,9 @@ defmodule Solve.Controller do
   end
 
   @doc """
-  Starts a controller GenServer.
+  Starts a standalone controller with truthy `:params`. Standalone controllers
+  have no subscription API. Declare a controller in a Solve app for managed
+  subscriptions and lifecycle.
   """
   @spec start_link(module(), keyword()) :: GenServer.on_start()
   def start_link(module, opts \\ []) when is_atom(module) and is_list(opts) do
@@ -474,80 +417,8 @@ defmodule Solve.Controller do
   end
 
   @doc """
-  Subscribes a process to controller updates and returns the current exposed state.
-  Returns `{:error, :reentrant_subscribe}` if the controller is the caller or subscriber.
-  """
-  @spec subscribe(GenServer.server(), pid()) :: map() | {:error, :reentrant_subscribe}
-  def subscribe(controller, subscriber \\ self())
-
-  def subscribe(controller, subscriber) when is_pid(subscriber) do
-    subscription_call(controller, {:subscribe, subscriber})
-  end
-
-  def subscribe(_controller, subscriber) do
-    raise ArgumentError, "subscribe/2 expects a pid subscriber, got: #{inspect(subscriber)}"
-  end
-
-  @doc false
-  def subscribe_snapshot(controller, subscriber, timeout \\ 1_000) do
-    subscription_call(controller, {:subscribe_snapshot, subscriber}, timeout)
-  end
-
-  @doc false
-  # Runtime retries supply a stable ref. A bare PID requests a new stream.
-  @spec subscribe_dependency(GenServer.server(), pid() | {pid(), reference()}, atom(), timeout()) ::
-          {:ok, Update.t(), reference()} | :failed | {:error, :reentrant_subscribe}
-  def subscribe_dependency(controller, subscriber, key, timeout \\ 1_000) do
-    subscription_call(controller, {:subscribe_dependency, subscriber, key}, timeout)
-  end
-
-  @doc false
-  @spec subscribe_with(GenServer.server(), pid(), dependency_encoder()) ::
-          {:ok, map(), reference()} | {:error, :reentrant_subscribe}
-  def subscribe_with(controller, subscriber, encoder)
-      when is_pid(subscriber) and is_function(encoder, 1) do
-    subscription_call(controller, {:subscribe_with, subscriber, encoder})
-  end
-
-  def subscribe_with(_controller, subscriber, _encoder) do
-    raise ArgumentError,
-          "subscribe_with/3 expects a pid subscriber and unary encoder, got: #{inspect(subscriber)}"
-  end
-
-  # A direct call to self (including by registered name) never reaches handle_call.
-  defp subscription_call(controller, request, timeout \\ 5_000) do
-    GenServer.call(controller, request, timeout)
-  catch
-    :exit, {:calling_self, {GenServer, :call, _}} -> {:error, :reentrant_subscribe}
-  end
-
-  @doc false
-  @spec unsubscribe(GenServer.server(), reference()) :: :ok
-  def unsubscribe(controller, subscription_ref) when is_reference(subscription_ref) do
-    GenServer.call(controller, {:unsubscribe, subscription_ref})
-  end
-
-  def unsubscribe(_controller, subscription_ref) do
-    raise ArgumentError,
-          "unsubscribe/2 expects a subscription reference, got: #{inspect(subscription_ref)}"
-  end
-
-  @doc false
-  # The runtime validates replies from custom controller implementations.
-  @spec unsubscribe_external(GenServer.server(), pid(), timeout()) :: term()
-  def unsubscribe_external(controller, subscriber, timeout \\ 1_000)
-
-  def unsubscribe_external(controller, subscriber, timeout) when is_pid(subscriber) do
-    GenServer.call(controller, {:unsubscribe_external, subscriber}, timeout)
-  end
-
-  def unsubscribe_external(_controller, subscriber, _timeout) do
-    raise ArgumentError,
-          "unsubscribe_external/3 expects a pid subscriber, got: #{inspect(subscriber)}"
-  end
-
-  @doc """
-  Dispatches an event to a controller.
+  Dispatches an event to a specific controller instance. An event sent to a
+  PID does not follow a replacement. For app targets use `Solve.dispatch/4`.
   """
   @spec dispatch(GenServer.server(), term(), term()) :: :ok
   def dispatch(controller, event, payload \\ %{}) do
@@ -599,114 +470,8 @@ defmodule Solve.Controller do
          generation: Keyword.get(opts, :generation),
          revision: 0,
          dependency_versions: Keyword.get(opts, :dependency_versions, %{}),
-         deps_changed?: deps_changed?,
-         subscribers: %{},
-         subscription_refs_by_pid: %{},
-         subscriber_monitor_refs_by_pid: %{},
-         external_subscription_refs_by_pid: %{}
+         deps_changed?: deps_changed?
        }}
-    end
-  end
-
-  @doc false
-  def __snapshot__(server_state) do
-    %Update{
-      app: server_state.solve_app,
-      controller_name: server_state.controller_name,
-      exposed_state: server_state.exposed_state,
-      version: if(server_state.generation, do: {server_state.generation, server_state.revision}),
-      pid: self(),
-      events: server_state.module.__events__()
-    }
-  end
-
-  @doc false
-  def __handle_dependency_subscribe__(subscriber, key, server_state) when is_pid(subscriber) do
-    __handle_dependency_subscribe__({subscriber, make_ref()}, key, server_state)
-  end
-
-  def __handle_dependency_subscribe__({subscriber, ref}, key, server_state)
-      when is_pid(subscriber) and is_reference(ref) do
-    case Map.get(server_state.subscribers, ref) do
-      nil ->
-        state = put_subscription(server_state, ref, subscriber, {:dependency, key})
-        {:reply, {:ok, __snapshot__(state), ref}, state}
-
-      %{subscriber: ^subscriber, kind: {:dependency, ^key}} ->
-        {:reply, {:ok, __snapshot__(server_state), ref}, server_state}
-
-      _other_subscription ->
-        {:reply, :failed, server_state}
-    end
-  end
-
-  @doc false
-  def __confirm_dependency__(target, ref, state) do
-    case state.subscribers[ref] do
-      %{subscriber: subscriber, kind: {:dependency, key}} when is_pid(state.solve_app) ->
-        send(
-          state.solve_app,
-          {:dependency_attached, target, subscriber, key, ref, __snapshot__(state)}
-        )
-
-      _ ->
-        :ok
-    end
-
-    {:noreply, state}
-  end
-
-  @doc false
-  def __handle_subscribe__(
-        subscriber,
-        %{exposed_state: exposed_state, external_subscription_refs_by_pid: external_refs} =
-          server_state
-      )
-      when is_pid(subscriber) do
-    server_state =
-      if Map.has_key?(external_refs, subscriber) do
-        server_state
-      else
-        subscription_ref = make_ref()
-
-        put_subscription(
-          server_state,
-          subscription_ref,
-          subscriber,
-          {:external, server_state.solve_app, server_state.controller_name}
-        )
-        |> put_in([:external_subscription_refs_by_pid, subscriber], subscription_ref)
-      end
-
-    {:reply, exposed_state, server_state}
-  end
-
-  @doc false
-  def __handle_subscribe_with__(
-        subscriber,
-        encoder,
-        %{exposed_state: exposed_state} = server_state
-      )
-      when is_pid(subscriber) and is_function(encoder, 1) do
-    subscription_ref = make_ref()
-
-    server_state =
-      put_subscription(server_state, subscription_ref, subscriber, {:internal, encoder})
-
-    {:reply, {:ok, exposed_state, subscription_ref}, server_state}
-  end
-
-  @doc false
-  def __handle_unsubscribe__(subscription_ref, server_state)
-      when is_reference(subscription_ref) do
-    {:reply, :ok, delete_subscription(server_state, subscription_ref)}
-  end
-
-  @doc false
-  def __handle_external_unsubscribe__(subscriber, server_state) when is_pid(subscriber) do
-    case Map.get(server_state.external_subscription_refs_by_pid, subscriber) do
-      nil -> {:reply, :ok, server_state}
-      ref -> {:reply, :ok, delete_subscription(server_state, ref)}
     end
   end
 
@@ -761,20 +526,22 @@ defmodule Solve.Controller do
   end
 
   @doc false
+  def __handle_dependency_replace__(key, version, value, server_state) do
+    if newer_dependency?(server_state, key, version) do
+      commit_dependency(server_state, key, version, value)
+    else
+      {:noreply, server_state}
+    end
+  end
+
+  @doc false
   def __handle_dependency_update_message__(
-        %DependencyUpdate{app: solve_app} = dependency_update,
+        %DependencyUpdate{app: solve_app, key: key, version: version} = update,
         %{solve_app: solve_app} = server_state
       ) do
-    previous = Map.get(server_state.dependency_versions, dependency_update.key)
-
-    if (server_state.generation == nil or dependency_update.version != nil) and
-         Update.newer?(dependency_update.version, previous) do
-      server_state =
-        server_state
-        |> apply_versioned_dependency_update(dependency_update)
-        |> refresh_exposed_state()
-
-      {:noreply, server_state}
+    if newer_dependency?(server_state, key, version) do
+      value = dependency_value(update, server_state.dependencies)
+      commit_dependency(server_state, key, version, value)
     else
       {:noreply, server_state}
     end
@@ -782,29 +549,6 @@ defmodule Solve.Controller do
 
   def __handle_dependency_update_message__(%DependencyUpdate{}, server_state) do
     {:noreply, server_state}
-  end
-
-  @doc false
-  def __handle_subscriber_down__(
-        subscriber,
-        %{subscriber_monitor_refs_by_pid: monitor_refs} = server_state
-      ) do
-    server_state =
-      if Map.has_key?(monitor_refs, subscriber) do
-        remove_subscriber(server_state, subscriber)
-      else
-        server_state
-      end
-
-    {:noreply, server_state}
-  end
-
-  @doc false
-  def __subscriber_monitor_match__?(ref, subscriber, %{
-        subscriber_monitor_refs_by_pid: monitor_refs
-      })
-      when is_reference(ref) and is_pid(subscriber) do
-    Map.get(monitor_refs, subscriber) == ref
   end
 
   @doc false
@@ -938,143 +682,42 @@ defmodule Solve.Controller do
     Process.put(:solve_app, app)
   end
 
-  defp apply_versioned_dependency_update(%{deps_changed?: false} = server_state, update) do
-    server_state = apply_dependency_update(update, server_state)
-    put_in(server_state.dependency_versions[update.key], update.version)
+  defp newer_dependency?(s, key, version) do
+    (s.generation == nil or version != nil) and
+      Update.newer?(version, Map.get(s.dependency_versions, key))
   end
 
-  defp apply_versioned_dependency_update(server_state, update) do
-    previous = Map.fetch(server_state.dependencies, update.key)
-    server_state = apply_dependency_update(update, server_state)
-    server_state = put_in(server_state.dependency_versions[update.key], update.version)
+  # Equal values still advance the fence and refresh exposure. A missing
+  # binding differs from an existing binding whose value is nil.
+  defp commit_dependency(s, key, version, value) do
+    deps = Map.put(s.dependencies, key, value)
+    versions = Map.put(s.dependency_versions, key, version)
 
-    if previous !== Map.fetch(server_state.dependencies, update.key) do
-      state =
-        run_deps_changed(
-          server_state.module,
-          server_state.state,
-          server_state.dependencies,
-          server_state.params,
-          server_state.solve_app
-        )
+    state =
+      if s.deps_changed? and Map.fetch(s.dependencies, key) !== {:ok, value} do
+        run_deps_changed(s.module, s.state, deps, s.params, s.solve_app)
+      else
+        s.state
+      end
 
-      %{server_state | state: state}
-    else
-      server_state
-    end
+    next = %{s | state: state, dependencies: deps, dependency_versions: versions}
+    {:noreply, refresh_exposed_state(next)}
   end
 
   defp run_deps_changed(module, state, dependencies, params, solve_app) do
     with_solve_app(solve_app, fn -> module.deps_changed(state, dependencies, params) end)
   end
 
-  defp apply_dependency_update(
-         %DependencyUpdate{key: key, op: :replace, value: value},
-         %{dependencies: dependencies} = server_state
-       ) do
-    %{server_state | dependencies: Map.put(dependencies, key, value)}
-  end
+  defp dependency_value(%DependencyUpdate{op: :replace, value: value}, _), do: value
 
-  defp apply_dependency_update(
-         %DependencyUpdate{key: key, op: :collection_put, id: id, value: value},
-         %{dependencies: dependencies} = server_state
-       ) do
+  defp dependency_value(%DependencyUpdate{key: key} = update, dependencies) do
     collection = dependencies |> Map.get(key, Collection.empty()) |> ensure_collection!(key)
 
-    %{
-      server_state
-      | dependencies: Map.put(dependencies, key, Collection.put(collection, id, value))
-    }
-  end
-
-  defp apply_dependency_update(
-         %DependencyUpdate{key: key, op: :collection_delete, id: id},
-         %{dependencies: dependencies} = server_state
-       ) do
-    collection = dependencies |> Map.get(key, Collection.empty()) |> ensure_collection!(key)
-    %{server_state | dependencies: Map.put(dependencies, key, Collection.delete(collection, id))}
-  end
-
-  defp apply_dependency_update(
-         %DependencyUpdate{key: key, op: :collection_reorder, ids: ids},
-         %{dependencies: dependencies} = server_state
-       ) do
-    collection = dependencies |> Map.get(key, Collection.empty()) |> ensure_collection!(key)
-
-    %{
-      server_state
-      | dependencies: Map.put(dependencies, key, Collection.reorder(collection, ids))
-    }
-  end
-
-  defp put_subscription(server_state, subscription_ref, subscriber, kind) do
-    {monitors, refs} =
-      SubscriberIndex.put(
-        server_state.subscriber_monitor_refs_by_pid,
-        server_state.subscription_refs_by_pid,
-        subscriber,
-        subscription_ref
-      )
-
-    entry = %{subscriber: subscriber, kind: kind}
-
-    %{
-      server_state
-      | subscribers: Map.put(server_state.subscribers, subscription_ref, entry),
-        subscriber_monitor_refs_by_pid: monitors,
-        subscription_refs_by_pid: refs
-    }
-  end
-
-  defp delete_subscription(%{subscribers: subscribers} = server_state, subscription_ref) do
-    case Map.pop(subscribers, subscription_ref) do
-      {nil, _subscribers} ->
-        server_state
-
-      {%{subscriber: subscriber}, subscribers} ->
-        external_refs =
-          case Map.get(server_state.external_subscription_refs_by_pid, subscriber) do
-            ^subscription_ref ->
-              Map.delete(server_state.external_subscription_refs_by_pid, subscriber)
-
-            _ ->
-              server_state.external_subscription_refs_by_pid
-          end
-
-        {monitors, refs} =
-          SubscriberIndex.delete(
-            server_state.subscriber_monitor_refs_by_pid,
-            server_state.subscription_refs_by_pid,
-            subscriber,
-            subscription_ref
-          )
-
-        %{
-          server_state
-          | subscribers: subscribers,
-            subscriber_monitor_refs_by_pid: monitors,
-            subscription_refs_by_pid: refs,
-            external_subscription_refs_by_pid: external_refs
-        }
+    case update.op do
+      :collection_put -> Collection.put(collection, update.id, update.value)
+      :collection_delete -> Collection.delete(collection, update.id)
+      :collection_reorder -> Collection.reorder(collection, update.ids)
     end
-  end
-
-  defp remove_subscriber(state, subscriber) do
-    {owned, monitors, refs} =
-      SubscriberIndex.pop_down(
-        state.subscriber_monitor_refs_by_pid,
-        state.subscription_refs_by_pid,
-        subscriber
-      )
-
-    %{
-      state
-      | subscribers: Map.drop(state.subscribers, owned),
-        subscriber_monitor_refs_by_pid: monitors,
-        subscription_refs_by_pid: refs,
-        external_subscription_refs_by_pid:
-          Map.delete(state.external_subscription_refs_by_pid, subscriber)
-    }
   end
 
   defp refresh_exposed_state(server_state) do
@@ -1099,65 +742,9 @@ defmodule Solve.Controller do
           revision: server_state.revision + 1
       }
 
-      broadcast_update(server_state, new_exposed_state)
+      if is_map_key(server_state, :graph_token), do: Solve.Runtime.Stream.publish(server_state)
       server_state
     end
-  end
-
-  defp broadcast_update(server_state, new_exposed_state) do
-    external_message =
-      if map_size(server_state.external_subscription_refs_by_pid) > 0,
-        do: Update.message(__snapshot__(server_state))
-
-    version = if server_state.generation, do: {server_state.generation, server_state.revision}
-
-    Enum.each(server_state.subscribers, fn {_subscription_ref, entry} ->
-      case build_subscriber_message(
-             entry,
-             server_state,
-             new_exposed_state,
-             external_message,
-             version
-           ) do
-        nil -> :ok
-        message -> send(entry.subscriber, message)
-      end
-    end)
-  end
-
-  defp build_subscriber_message(
-         %{kind: {:external, _solve_app, _controller_name}},
-         _server_state,
-         _new_exposed_state,
-         external_message,
-         _version
-       ) do
-    external_message
-  end
-
-  defp build_subscriber_message(
-         %{kind: {:dependency, key}},
-         server_state,
-         new_exposed_state,
-         _external_message,
-         version
-       ) do
-    DependencyUpdate.replace(
-      server_state.solve_app,
-      key,
-      new_exposed_state,
-      version
-    )
-  end
-
-  defp build_subscriber_message(
-         %{kind: {:internal, encoder}},
-         _server_state,
-         new_exposed_state,
-         _external_message,
-         _version
-       ) do
-    encoder.(new_exposed_state)
   end
 
   defp ensure_collection!(%Collection{} = collection, _key), do: collection

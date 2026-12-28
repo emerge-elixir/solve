@@ -122,6 +122,10 @@ defmodule Solve.DependencyGraph do
     "invalid controller graph in #{inspect(module)}: controller #{inspect(name)} dependencies must be a list of dependency specs, got #{inspect(dependencies)}"
   end
 
+  defp format_error(module, {:invalid_timeout, name, key, value}) do
+    "invalid controller graph in #{inspect(module)}: controller #{inspect(name)} #{key} must be a positive integer in milliseconds, got #{inspect(value)}"
+  end
+
   defp format_error(module, {:invalid_params, name, params}) do
     "invalid controller graph in #{inspect(module)}: controller #{inspect(name)} params must be a literal value or a unary function, got #{inspect(params)}"
   end
