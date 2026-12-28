@@ -31,7 +31,7 @@ defmodule Solve.ChildSpecTest do
 
   test "uses the configured name and preserves all start options" do
     for name <- [__MODULE__.NamedApp, {:global, {__MODULE__, :app}}, nil] do
-      opts = [name: name, params: %{value: 42}, controller_start_timeout: 100]
+      opts = [name: name, params: %{value: 42}, publisher_threshold: 2]
 
       assert App.child_spec(opts) == %{
                id: {App, name},
@@ -42,11 +42,25 @@ defmodule Solve.ChildSpecTest do
     end
   end
 
+  test "publisher threshold must be a positive integer or :infinity" do
+    for threshold <- [false, 0, -1, 1.0] do
+      assert_raise ArgumentError, ~r/publisher_threshold/, fn ->
+        Solve.Runtime.init(App, publisher_threshold: threshold)
+      end
+    end
+  end
+
+  test "the old app-wide timeout reports how to migrate" do
+    assert_raise ArgumentError, ~r/controller_start_timeout.*:start_timeout.*controller!/, fn ->
+      Solve.Runtime.init(App, controller_start_timeout: 100)
+    end
+  end
+
   test "can start an app from its module in a supervision tree" do
     pid = start_supervised!(App)
 
     assert Process.whereis(App) == pid
-    assert Solve.controller_pid(pid, :missing) == nil
+    assert Solve.subscribe(pid, :missing) == nil
   end
 
   test "can supervise multiple named instances of the same app" do

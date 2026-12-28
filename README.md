@@ -44,14 +44,10 @@ Add `solve` to your dependencies:
 ```elixir
 def deps do
   [
-    {:solve, "~> 0.4.1"}
+    {:solve, "~> 0.5.0"}
   ]
 end
 ```
-
-When upgrading from 0.3 to 0.4, restart the Solve application and any
-long-lived processes using `Solve.Lookup`. Loading new code alone does not
-migrate running controllers or cached subscriptions.
 
 ## Writing an application
 

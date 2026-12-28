@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.5.0] - 2026-12-28
+
+### Breaking changes
+- Removed `Solve.controller_pid(app, target)` and `Solve.Controller.subscribe/1,2`. Use `Solve.dispatch/4` and `Solve.subscribe/2` with a controller name or `{collection, id}`.
+- Collection subscriptions return a full collection initially, then incremental updates. Use `Solve.Collection.apply_update/2` or `Solve.Lookup.collection/2`. Older Lookup readers cannot process these updates.
+- Lookup events now follow controller replacements and restarts within the same app. Removing a collection item invalidates its events.
+- A controller no longer receives the dependency change that stops or replaces it.
+- `controller!` now accepts `:start_timeout` and `:stop_timeout` (both default to 5,000 ms). `:start_timeout` replaces the app-wide `:controller_start_timeout`.
+
+### Changed
+- Starting a controller no longer delays events for unrelated controllers.
+- Subscribing to a blocked controller or reading it for the first time through Lookup can now time out.
+- Blocked `params` or `collect` callbacks no longer prevent app shutdown.
+
 ## [0.4.1] - 2026-12-16
 
 ### Fixed

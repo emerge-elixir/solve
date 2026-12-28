@@ -26,9 +26,16 @@ defmodule Solve.LookupRemoteTest do
       {:reply, result, state}
     end
 
+    def read(app, targets) do
+      Enum.map(targets, fn
+        :items -> Lookup.collection(app, :items)
+        target -> Lookup.solve(app, target)
+      end)
+    end
+
     @impl Solve.Lookup
     def handle_solve_updated(updated, state) do
-      values = Enum.map(state.targets, &Lookup.solve(state.app, &1))
+      values = read(state.app, state.targets)
       send(state.owner, {:render, self(), updated, values})
       {:ok, state}
     end
@@ -74,6 +81,35 @@ defmodule Solve.LookupRemoteTest do
     assert Recovery.state().watcher == nil
     assert map_size(cache().apps) == 1
     assert map_size(cache().apps[app].refs) == 3
+  end
+
+  test "disconnect removes a remote reader from a live local sender" do
+    {peer, host} = peer()
+    app = start_supervised!({App, name: nil, publisher_threshold: 2})
+    owner = Solve.TestRuntime.manager(app, :source)
+    reader = :peer.call(peer, :erlang, :spawn, [:timer, :sleep, [:infinity]])
+    assert node(reader) == host
+    assert %{value: 1} = Solve.subscribe(app, :source, reader)
+    assert %{value: 1} = Solve.subscribe(app, :source)
+    assert :ok == GenServer.call(owner, :await_inputs)
+    sender = :sys.get_state(owner).sender
+    assert :sys.get_state(sender).audience == MapSet.new([self(), reader])
+
+    :peer.stop(peer)
+    deadline = System.monotonic_time(:millisecond) + 2_000
+    await_removal(owner, reader, deadline)
+    assert :ok == GenServer.call(owner, :await_inputs)
+    assert :sys.get_state(sender).audience == MapSet.new([self()])
+    Solve.dispatch(app, :source, :set, 2)
+    assert_receive %Solve.Message{payload: %{exposed_state: %{value: 2}}}, 1000
+  end
+
+  defp await_removal(owner, reader, deadline) do
+    if Map.has_key?(:sys.get_state(owner).subscriber_monitors, reader) do
+      assert System.monotonic_time(:millisecond) < deadline
+      Process.sleep(5)
+      await_removal(owner, reader, deadline)
+    end
   end
 
   test "app-only restart automatically rerenders equal values with new event routes" do
@@ -141,6 +177,163 @@ defmodule Solve.LookupRemoteTest do
     assert_receive {:render, ^view, _, [%{value: 4}]}, 2_000
   end
 
+  for lifetime <- [:survives, :restarts] do
+    @tag capture_log: true, lifetime: lifetime
+    test "first recovered render uses the latest published state when the app #{lifetime}", %{
+      lifetime: lifetime
+    } do
+      {peer, host} = peer()
+      first = boot(peer)
+      address = {:lookup_recovery_app, host}
+      targets = [:source, :items, {:items, 1}, {:items, 1.0}]
+      view = view(address, targets)
+
+      assert [%{value: 1}, %{ids: [1, 1.0]}, %{value: :int} = old, %{value: :float}] =
+               run(view, fn -> View.read(address, targets) end)
+
+      cookie = Node.get_cookie()
+      :peer.call(peer, :logger, :set_primary_config, [:level, :emergency])
+      Node.set_cookie(host, :wrong_lookup_cookie)
+
+      current =
+        try do
+          assert Node.disconnect(host)
+          assert_receive {:connection, ^view, ^address, {:reconnecting, :noconnection}}, 2_000
+
+          app =
+            if lifetime == :restarts do
+              stop_remote(peer, first)
+              boot(peer)
+            else
+              first
+            end
+
+          assert :ok = :peer.call(peer, App, :publish_changes, [])
+          refute host in Node.list(:connected)
+          app
+        after
+          Node.set_cookie(host, cookie)
+        end
+
+      assert_receive {:connection, ^view, ^address, {:connected, ^current}}, 3_000
+      assert_receive {:render, ^view, updated, values}, 2_000
+      assert %{^current => %{collections: [:items], refs: refs}} = updated
+      assert MapSet.new(refs) == MapSet.new([:source, {:items, 1}, {:items, 1.0}])
+      assert [%{value: 30}, %{ids: [2, 1], items: rows}, %{value: :latest} = fresh, nil] = values
+      assert %{2 => %{value: :added}, 1 => ^fresh} = rows
+      assert map_size(rows) == 2
+      refute Lookup.event(old, :set) == Lookup.event(fresh, :set)
+
+      Solve.dispatch(current, :source, :set, 31)
+      assert_receive {:render, ^view, _, [%{value: 31}, _, _, _]}, 2_000
+
+      # The row and list are separate subscriptions. Both must stay live.
+      Lookup.dispatch(Lookup.event(fresh, :set), :live)
+      assert_receive {:render, ^view, _, _}, 2_000
+      assert_receive {:render, ^view, _, [_, list, item, nil]}, 2_000
+      assert %{value: :live} = item
+      assert list.items[1] === item
+    end
+  end
+
+  for outcome <- [:completes, :disconnects] do
+    @tag capture_log: true, overlap: outcome
+    test "Lookup converges when publication overlaps recovery and the handshake #{outcome}", %{
+      overlap: outcome
+    } do
+      {peer, host} = peer()
+      app = boot(peer)
+      address = {:lookup_recovery_app, host}
+      targets = [:other, :items, :source, {:items, 1}, {:items, 1.0}]
+      view = view(address, targets)
+      worker = Solve.TestRuntime.worker(app, :source)
+      cookie = Node.get_cookie()
+      :peer.call(peer, :logger, :set_primary_config, [:level, :emergency])
+
+      assert [%{value: 2}, %{ids: [1, 1.0]}, %{value: 1}, _, _] =
+               run(view, fn -> View.read(address, targets) end)
+
+      # Hold the reply for :source after the list and :other snapshots.
+      :ok = :sys.suspend(worker)
+      Node.set_cookie(host, :wrong_lookup_cookie)
+
+      try do
+        assert Node.disconnect(host)
+        assert_receive {:connection, ^view, ^address, {:reconnecting, :noconnection}}, 2_000
+        Node.set_cookie(host, cookie)
+
+        await_queued(peer, worker, fn
+          {:"$gen_cast", {:register, _, :snapshot, ^view, _}} -> true
+          _ -> false
+        end)
+
+        assert :ok = :peer.call(peer, App, :publish_changes, [:other, :during])
+        await_push(view, :other, %{value: 30})
+        await_push(view, :items, {:item, 1, %{value: :during}})
+
+        refute_received {:render, ^view, _, _}
+
+        if outcome == :disconnects do
+          Node.set_cookie(host, :wrong_lookup_cookie)
+          assert Node.disconnect(host)
+          :ok = :peer.call(peer, :sys, :resume, [worker])
+          assert :ok = :peer.call(peer, App, :publish_changes, [:source, :after_gap])
+        else
+          Solve.dispatch(app, :source, :set, 30)
+          await_queued(peer, worker, &match?({:"$gen_cast", {:event, :set, 30}}, &1))
+          :ok = :sys.resume(worker)
+        end
+      after
+        Node.set_cookie(host, cookie)
+      end
+
+      latest = if outcome == :disconnects, do: :after_gap, else: :during
+      assert_receive {:connection, ^view, ^address, {:connected, ^app}}, 3_000
+
+      # No further reads or writes to prompt a refresh. Independent snapshots
+      # and pushes may render in different orders, but must converge unaided.
+      assert_receive {:render, ^view, _,
+                      [
+                        %{value: 30},
+                        %{ids: [2, 1], items: %{1 => %{value: ^latest}} = rows},
+                        %{value: 30},
+                        %{value: ^latest} = item,
+                        nil
+                      ]},
+                     2_000
+
+      assert %{2 => %{value: :added}, 1 => ^item} = rows
+      assert map_size(rows) == 2
+      Lookup.dispatch(Lookup.event(item, :set), :live)
+
+      assert_receive {:render, ^view, _,
+                      [_, %{items: %{1 => %{value: :live}}}, _, %{value: :live}, nil]},
+                     2_000
+    end
+  end
+
+  defp await_push(view, target, value) do
+    await_queued(nil, view, fn
+      %Solve.Message{payload: %{controller_name: ^target, exposed_state: ^value}} -> true
+      _ -> false
+    end)
+  end
+
+  defp await_queued(peer, pid, match, deadline \\ System.monotonic_time(:millisecond) + 2_000) do
+    {:messages, messages} =
+      if peer,
+        do: :peer.call(peer, Process, :info, [pid, :messages]),
+        else: Process.info(pid, :messages)
+
+    unless Enum.any?(messages, match) do
+      assert System.monotonic_time(:millisecond) < deadline,
+             "expected queued message on #{inspect(pid)}, got #{inspect(messages)}"
+
+      Process.sleep(5)
+      await_queued(peer, pid, match, deadline)
+    end
+  end
+
   test "live remote name remains pinned, named dispatch resolves current owner, missing target is cold" do
     {peer, host} = peer()
     first = boot(peer)
@@ -154,6 +347,8 @@ defmodule Solve.LookupRemoteTest do
     assert cache().aliases[address] == first
     assert Lookup.solve(address, :other).value == 2
     assert cache().aliases[address] == second
+    # Resolving :other fences the directory but not :source's worker.
+    :ok = GenServer.call(Solve.TestRuntime.manager(second, :source), :await_inputs)
     assert Lookup.solve(address, :source).value == 23
     assert Lookup.solve(first, :source).value == 1
     assert :ok = Lookup.unsubscribe(address, :source)
@@ -186,7 +381,7 @@ defmodule Solve.LookupRemoteTest do
     assert Lookup.handle_message(candidate) == %{}
     assert Lookup.status(address) == :unknown
     assert cache() == %{apps: %{}, aliases: %{}}
-    assert :peer.call(peer, :sys, :get_state, [second]).subscribers == %{}
+    assert Solve.TestRuntime.subscribers(second) == %{}
     assert Recovery.state().watcher == nil
   end
 
@@ -257,7 +452,7 @@ defmodule Solve.LookupRemoteTest do
   end
 
   test "a client starting before the remote node recovers through ordinary distribution autoconnect" do
-    distribution()
+    Solve.TestDistribution.start()
     short = :peer.random_name()
     host_part = node() |> Atom.to_string() |> String.split("@") |> List.last()
     host = String.to_atom("#{short}@#{host_part}")
@@ -297,7 +492,7 @@ defmodule Solve.LookupRemoteTest do
     Lookup.unsubscribe(address, :items)
     Lookup.unsubscribe(address, {:items, 1.0})
     assert Recovery.state().bindings == %{}
-    assert :peer.call(peer, :sys, :get_state, [second]).subscribers == %{}
+    assert Solve.TestRuntime.subscribers(second) == %{}
   end
 
   test "different aliases split safely after restart without rebinding a pinned PID" do
@@ -364,7 +559,7 @@ defmodule Solve.LookupRemoteTest do
   end
 
   defp peer(name \\ :peer.random_name()) do
-    distribution()
+    Solve.TestDistribution.start()
     {peer, host} = start_peer(name)
     # :peer.call uses standard I/O, so successful setup does not imply that
     # the distribution channel used by the first Lookup RPC is ready.
@@ -384,14 +579,6 @@ defmodule Solve.LookupRemoteTest do
 
         Process.sleep(20)
         await_distribution(host, deadline)
-    end
-  end
-
-  defp distribution do
-    unless Node.alive?() do
-      {_, 0} = System.cmd("epmd", ["-daemon"])
-      {:ok, _} = Node.start(:"lookup_recovery_#{System.pid()}", :shortnames)
-      on_exit(fn -> Node.stop() end)
     end
   end
 

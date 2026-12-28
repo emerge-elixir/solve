@@ -535,11 +535,11 @@ defmodule Solve.RuntimeTest do
              state: {:derived_state, 1}
            }
 
-    state = :sys.get_state(app)
+    targets = Solve.TestRuntime.targets(app)
 
-    assert Map.keys(state.targets) |> Enum.sort() == [:derived, :source]
-    assert is_pid(state.targets.source.pid)
-    assert is_pid(state.targets.derived.pid)
+    assert Map.keys(targets) |> Enum.sort() == [:derived, :source]
+    assert is_pid(targets.source.pid)
+    assert is_pid(targets.derived.pid)
   end
 
   test "controllers start, replace, stop, and restart from params changes" do
@@ -550,7 +550,7 @@ defmodule Solve.RuntimeTest do
     refute_receive {:derived_init, _, _, _}
 
     assert Solve.subscribe(app, :derived) == nil
-    assert Solve.controller_pid(app, :derived) == nil
+    assert Solve.TestRuntime.worker(app, :derived) == nil
 
     assert :ok = Solve.dispatch(app, :derived, :ignored, :payload)
     assert :ok = Solve.dispatch(app, :missing, :ignored, :payload)
@@ -649,7 +649,7 @@ defmodule Solve.RuntimeTest do
              state: :stable
            }
 
-    stable_pid = Solve.controller_pid(app, :stable)
+    stable_pid = Solve.TestRuntime.worker(app, :stable)
 
     assert :ok = Solve.dispatch(app, :source, :set, 2)
 
@@ -663,7 +663,7 @@ defmodule Solve.RuntimeTest do
     }
 
     refute_receive {:stable_init, _, _, _}, 50
-    assert Solve.controller_pid(app, :stable) == stable_pid
+    assert Solve.TestRuntime.worker(app, :stable) == stable_pid
   end
 
   test "dependents keep receiving updates after a singleton dependency is replaced" do
@@ -674,8 +674,8 @@ defmodule Solve.RuntimeTest do
 
     assert Solve.subscribe(app, :leaf) == %{middle: %{label: 1, count: 0}}
 
-    leaf_pid = Solve.controller_pid(app, :leaf)
-    middle_pid = Solve.controller_pid(app, :middle)
+    leaf_pid = Solve.TestRuntime.worker(app, :leaf)
+    middle_pid = Solve.TestRuntime.worker(app, :middle)
 
     assert :ok = Solve.dispatch(app, :source, :set, 2)
 
@@ -691,7 +691,7 @@ defmodule Solve.RuntimeTest do
       }
     }
 
-    assert Solve.controller_pid(app, :leaf) == leaf_pid
+    assert Solve.TestRuntime.worker(app, :leaf) == leaf_pid
     refute_receive {:middle_dependent_init, _}, 50
 
     assert :ok = Solve.dispatch(app, :middle, :bump, %{})
@@ -717,8 +717,8 @@ defmodule Solve.RuntimeTest do
 
     assert Solve.subscribe(app, :projection) == %{label: :all, titles: ["Todo", "Doing"]}
 
-    item_pid = Solve.controller_pid(app, {:column, 1})
-    projection_pid = Solve.controller_pid(app, :projection)
+    item_pid = Solve.TestRuntime.worker(app, {:column, 1})
+    projection_pid = Solve.TestRuntime.worker(app, :projection)
 
     updated_columns = [
       %{id: 1, title: "Backlog", visible?: true},
@@ -750,7 +750,7 @@ defmodule Solve.RuntimeTest do
       }
     }
 
-    assert Solve.controller_pid(app, :projection) == projection_pid
+    assert Solve.TestRuntime.worker(app, :projection) == projection_pid
     refute_receive {:collection_projection_init, _, _}, 50
   end
 
@@ -760,7 +760,7 @@ defmodule Solve.RuntimeTest do
     assert_receive {:crashy_init, 1}
     assert Solve.subscribe(app, :crashy) == %{value: 1}
 
-    pid = Solve.controller_pid(app, :crashy)
+    pid = Solve.TestRuntime.worker(app, :crashy)
 
     capture_log(fn ->
       assert :ok = Solve.dispatch(app, :crashy, :crash, :boom)
@@ -870,8 +870,8 @@ defmodule Solve.RuntimeTest do
              }
            }
 
-    assert Solve.controller_pid(app, :column) == nil
-    assert is_pid(Solve.controller_pid(app, {:column, 1}))
+    assert Solve.TestRuntime.worker(app, :column) == nil
+    assert is_pid(Solve.TestRuntime.worker(app, {:column, 1}))
     assert Solve.subscribe(app, {:column, 1}) == %{id: 1, title: "Todo", visible?: true}
   end
 
@@ -886,7 +886,7 @@ defmodule Solve.RuntimeTest do
 
     assert Solve.subscribe(app, :projection) == %{label: :all, titles: ["Todo", "Doing"]}
 
-    projection_pid = Solve.controller_pid(app, :projection)
+    projection_pid = Solve.TestRuntime.worker(app, :projection)
 
     assert :ok = Solve.dispatch(app, {:column, 1}, :rename, "Backlog")
 
@@ -899,7 +899,7 @@ defmodule Solve.RuntimeTest do
       }
     }
 
-    assert Solve.controller_pid(app, :projection) == projection_pid
+    assert Solve.TestRuntime.worker(app, :projection) == projection_pid
     refute_receive {:collection_projection_init, _, _}, 50
   end
 
@@ -953,13 +953,15 @@ defmodule Solve.RuntimeTest do
     assert :ok = Solve.dispatch(app, {:callback_item, 1}, :report, :before)
     assert_receive {:callback_item_report, 1, :before, %{tag: :initial}}
 
-    assert :ok = Solve.dispatch(app, :callback_catalog, :set_callback_tag, :updated)
-    assert await_target_callbacks(app, {:callback_item, 1}, %{tag: :updated}) == %{tag: :updated}
-    assert :ok = Solve.dispatch(app, {:callback_item, 1}, :report, :after)
+    for tag <- [1, 1.0] do
+      assert :ok = Solve.dispatch(app, :callback_catalog, :set_callback_tag, tag)
+      Solve.TestRuntime.settle(app)
+      assert :ok = Solve.dispatch(app, {:callback_item, 1}, :report, :after)
+      assert_receive {:callback_item_report, 1, :after, %{tag: ^tag}}
+      assert Solve.TestRuntime.worker(app, {:callback_item, 1}) == item_pid
+    end
 
-    assert_receive {:callback_item_report, 1, :after, %{tag: :updated}}
-    assert Solve.controller_pid(app, {:callback_item, 1}) == item_pid
-    refute_receive {:callback_item_init, 1, _title}, 50
+    refute_received {:callback_item_init, 1, _title}
   end
 
   test "controller spec callbacks can dispatch through the current app during event handling" do
@@ -1032,7 +1034,7 @@ defmodule Solve.RuntimeTest do
   end
 
   defp await_controller_pid(app, controller_name, attempts) do
-    case Solve.controller_pid(app, controller_name) do
+    case Solve.TestRuntime.worker(app, controller_name) do
       pid when is_pid(pid) ->
         pid
 
@@ -1049,7 +1051,7 @@ defmodule Solve.RuntimeTest do
   end
 
   defp await_controller_stop(app, controller_name, attempts) do
-    case Solve.controller_pid(app, controller_name) do
+    case Solve.TestRuntime.worker(app, controller_name) do
       nil ->
         nil
 
@@ -1066,30 +1068,13 @@ defmodule Solve.RuntimeTest do
   end
 
   defp await_pid_change(app, controller_name, old_pid, attempts) do
-    case Solve.controller_pid(app, controller_name) do
+    case Solve.TestRuntime.worker(app, controller_name) do
       pid when is_pid(pid) and pid != old_pid ->
         pid
 
       _pid ->
         Process.sleep(10)
         await_pid_change(app, controller_name, old_pid, attempts - 1)
-    end
-  end
-
-  defp await_target_callbacks(app, target, expected, attempts \\ 50)
-
-  defp await_target_callbacks(_app, target, expected, 0) do
-    flunk("target #{inspect(target)} callbacks did not change to #{inspect(expected)} in time")
-  end
-
-  defp await_target_callbacks(app, target, expected, attempts) do
-    callbacks = :sys.get_state(app).targets |> Map.fetch!(target) |> Map.fetch!(:callbacks)
-
-    if callbacks == expected do
-      callbacks
-    else
-      Process.sleep(10)
-      await_target_callbacks(app, target, expected, attempts - 1)
     end
   end
 

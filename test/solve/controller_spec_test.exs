@@ -17,6 +17,18 @@ defmodule Solve.ControllerSpecTest do
   defmodule CounterController do
   end
 
+  test "controller timeouts default independently and must be positive milliseconds" do
+    spec = controller!(name: :counter, module: CounterController)
+    assert %{start_timeout: 5_000, stop_timeout: 5_000} = spec
+    legacy = Map.drop(spec, [:start_timeout, :stop_timeout])
+    assert {:ok, ^spec} = ControllerSpec.validate(legacy)
+
+    for key <- [:start_timeout, :stop_timeout], value <- [0, -1, nil, false, 1.5, :infinity] do
+      assert {:error, {:invalid_timeout, :counter, ^key, ^value}} =
+               ControllerSpec.validate(Map.put(spec, key, value))
+    end
+  end
+
   test "validate/1 accepts collection controllers with collect/1" do
     spec =
       controller!(

@@ -83,7 +83,8 @@ defmodule Solve.EventPayloadTest do
   end
 
   defp assert_payload(pid, payload) do
-    # A public synchronous read also orders the preceding send; no polling needed.
-    assert Solve.Controller.subscribe(pid) == %{payload: payload, unexpected: []}
+    :ok = GenServer.call(pid, :await_inputs)
+    worker = :sys.get_state(pid).targets.receiver.pid
+    assert :sys.get_state(worker).exposed_state == %{payload: payload, unexpected: []}
   end
 end

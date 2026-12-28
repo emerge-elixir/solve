@@ -243,7 +243,7 @@ defmodule Solve.LookupRecoveryTest do
     assert catch_exit(Lookup.solve(name, :off))
     assert :ok = Lookup.unsubscribe(name, :other)
     assert %{^app => %{refs: [:off]}} = Lookup.handle_message(recover)
-    assert :sys.get_state(app).subscribers == %{off: MapSet.new([self()])}
+    assert Solve.TestRuntime.subscribers(app) == %{off: MapSet.new([self()])}
     assert :ok = Lookup.unsubscribe(name, :off)
     assert Recovery.state().watcher == nil
   end
@@ -558,7 +558,7 @@ defmodule Solve.LookupRecoveryTest do
       assert Recovery.state().bindings == %{}
       assert Recovery.state().watcher == nil
       assert cache() == %{apps: %{}, aliases: %{}}
-      assert :sys.get_state(second).subscribers == %{}
+      assert Solve.TestRuntime.subscribers(second) == %{}
       GenServer.stop(second)
     end
 

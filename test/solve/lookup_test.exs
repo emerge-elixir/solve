@@ -271,7 +271,7 @@ defmodule Solve.LookupTest do
     assert counter.count == 1
 
     assert {pid, {:solve_event, :increment}} = Solve.Lookup.events(counter).increment
-    assert pid == Solve.controller_pid(app, :counter)
+    assert pid == Solve.TestRuntime.manager(app, :counter)
 
     assert Solve.controller_events(app, :counter) == [:increment]
 
@@ -286,13 +286,13 @@ defmodule Solve.LookupTest do
     assert Map.has_key?(events, :increment)
   end
 
-  test "event/3 returns a direct controller tuple for singleton lookups" do
+  test "event/3 returns a manager tuple for singleton lookups" do
     app = start_app(LookupSolve, %{initial: 1})
 
     counter = Solve.Lookup.solve(app, :counter)
 
     assert {pid, {:solve_event, :increment, 1}} = Solve.Lookup.event(counter, :increment, 1)
-    assert pid == Solve.controller_pid(app, :counter)
+    assert pid == Solve.TestRuntime.manager(app, :counter)
 
     send(pid, {:solve_event, :increment, 1})
 
@@ -311,13 +311,14 @@ defmodule Solve.LookupTest do
     assert Solve.Lookup.solve(app, :counter).count == 2
   end
 
-  test "events/1 refreshes direct pid refs after controller replacement" do
+  test "events/1 preserves the logical address after controller replacement" do
     app = start_app(RefreshLookupSolve, %{initial: 1, test_pid: self()})
 
     assert_receive {:refresh_counter_init, initial_pid, 1}
 
     counter = Solve.Lookup.solve(app, :counter)
-    assert {^initial_pid, {:solve_event, :increment}} = Solve.Lookup.events(counter).increment
+    assert {manager, {:solve_event, :increment}} = Solve.Lookup.events(counter).increment
+    assert manager == Solve.TestRuntime.manager(app, :counter)
 
     assert :ok = Solve.dispatch(app, :driver, :set_initial, 5)
 
@@ -338,8 +339,7 @@ defmodule Solve.LookupTest do
 
     refreshed = Solve.Lookup.solve(app, :counter)
 
-    assert {^replacement_pid, {:solve_event, :increment}} =
-             Solve.Lookup.events(refreshed).increment
+    assert {^manager, {:solve_event, :increment}} = Solve.Lookup.events(refreshed).increment
   end
 
   test "lookup cache stays fresh when app is addressed by registered name" do
@@ -422,6 +422,8 @@ defmodule Solve.LookupTest do
 
     assert %{} ==
              Solve.Lookup.handle_message(Solve.Message.dispatch(app, :counter, :increment, %{}))
+
+    Solve.TestRuntime.settle(app)
 
     assert await_counter_value(app, 2) == 2
   end
@@ -526,8 +528,31 @@ defmodule Solve.LookupTest do
              }
            }
 
-    assert {pid, {:solve_event, :rename}} = columns.items[1].events_.rename
-    assert pid == Solve.controller_pid(app, {:column, 1})
+    assert {pid, {:solve_event, {1, ref, :rename}}} = columns.items[1].events_.rename
+    assert is_reference(ref)
+    assert pid == Solve.TestRuntime.manager(app, :column)
+  end
+
+  test "legacy item and full collection updates without event_route use the published PID" do
+    app = start_app(CollectionLookupSolve, %{columns: [%{id: 1, title: "Todo"}]})
+    pid = Solve.subscribe_snapshot(app, {:column, 1}).pid
+    Solve.Lookup.collection(app, :column)
+    Solve.Lookup.solve(app, {:column, 1})
+
+    for target <- [:column, {:column, 1}] do
+      snapshot = Solve.subscribe_snapshot(app, target)
+      {generation, revision} = snapshot.version
+      legacy = Map.drop(snapshot, [:event_route, :item_versions])
+
+      for n <- 1..2 do
+        update = %{legacy | version: {generation, revision + n}}
+        assert %{^app => _} = Solve.Lookup.handle_message(Solve.Update.message(update))
+      end
+    end
+
+    row = Solve.Lookup.solve(app, {:column, 1})
+    assert row == Solve.Lookup.collection(app, :column).items[1]
+    assert {^pid, {:solve_event, :rename}} = Solve.Lookup.event(row, :rename)
   end
 
   test "events/1 returns nil for Solve.Collection" do
@@ -562,22 +587,24 @@ defmodule Solve.LookupTest do
     assert column.id == 1
     assert column.title == "Todo"
 
-    assert {pid, {:solve_event, :rename}} = column.events_.rename
-    assert pid == Solve.controller_pid(app, {:column, 1})
+    assert {pid, {:solve_event, {1, ref, :rename}}} = column.events_.rename
+    assert is_reference(ref)
+    assert pid == Solve.TestRuntime.manager(app, :column)
   end
 
-  test "event/2 and event/3 return direct controller tuples for collected children" do
+  test "event/2 and event/3 return membership-scoped tuples for collected children" do
     app = start_app(CollectionLookupSolve, %{columns: [%{id: 1, title: "Todo"}]})
 
     column = Solve.Lookup.solve(app, {:column, 1})
 
-    assert {pid, {:solve_event, :rename}} = Solve.Lookup.event(column, :rename)
-    assert pid == Solve.controller_pid(app, {:column, 1})
+    assert {pid, {:solve_event, {1, ref, :rename}}} = Solve.Lookup.event(column, :rename)
+    assert is_reference(ref)
+    assert pid == Solve.TestRuntime.manager(app, :column)
 
-    assert {^pid, {:solve_event, :rename, "Backlog"}} =
+    assert {^pid, {:solve_event, {1, ^ref, :rename}, "Backlog"}} =
              Solve.Lookup.event(column, :rename, "Backlog")
 
-    send(pid, {:solve_event, :rename, "Backlog"})
+    send(pid, {:solve_event, {1, ref, :rename}, "Backlog"})
 
     assert_receive %Solve.Message{
                      type: :update,
@@ -603,7 +630,7 @@ defmodule Solve.LookupTest do
     assert_receive %Solve.Message{
                      payload: %Solve.Update{
                        controller_name: :column,
-                       exposed_state: %Collection{items: %{1 => %{title: "Backlog"}}}
+                       exposed_state: {:item, 1, %{title: "Backlog"}}
                      }
                    } = message
 

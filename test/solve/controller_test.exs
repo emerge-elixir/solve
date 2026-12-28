@@ -318,17 +318,17 @@ defmodule Solve.ControllerTest do
              )
 
     assert_receive {:flexible_arity_init, %{source: %{value: 10}}}
-    assert Solve.Controller.subscribe(pid) == %{last: nil}
+    assert :sys.get_state(pid).exposed_state == %{last: nil}
 
     one_payload = %{test_pid: self(), value: 1}
     assert :ok = Solve.Controller.dispatch(pid, :one, one_payload)
     assert_receive {:one_args, ^one_payload}
-    assert Solve.Controller.subscribe(pid) == %{last: {:one, 1}}
+    assert :sys.get_state(pid).exposed_state == %{last: {:one, 1}}
 
     assert :ok = Solve.Controller.dispatch(pid, :two, :two_payload)
     assert_receive {:two_args, :two_payload, %{test_pid: test_pid, last: {:one, 1}}}
     assert test_pid == self()
-    assert Solve.Controller.subscribe(pid) == %{last: {:two, :two_payload}}
+    assert :sys.get_state(pid).exposed_state == %{last: {:two, :two_payload}}
 
     assert :ok = Solve.Controller.dispatch(pid, :three, :three_payload)
 
@@ -336,7 +336,7 @@ defmodule Solve.ControllerTest do
                     %{test_pid: test_pid, last: {:two, :two_payload}}, %{source: %{value: 10}}}
 
     assert test_pid == self()
-    assert Solve.Controller.subscribe(pid) == %{last: {:three, :three_payload}}
+    assert :sys.get_state(pid).exposed_state == %{last: {:three, :three_payload}}
 
     assert :ok = Solve.Controller.dispatch(pid, :four, :four_payload)
 
@@ -345,7 +345,7 @@ defmodule Solve.ControllerTest do
                     %{source: %{value: 10}}, ^callbacks}
 
     assert test_pid == self()
-    assert Solve.Controller.subscribe(pid) == %{last: {:four, :four_payload}}
+    assert :sys.get_state(pid).exposed_state == %{last: {:four, :four_payload}}
 
     assert :ok = Solve.Controller.dispatch(pid, :five, :five_payload)
 
@@ -354,10 +354,10 @@ defmodule Solve.ControllerTest do
                     ^callbacks, ^params}
 
     assert test_pid == self()
-    assert Solve.Controller.subscribe(pid) == %{last: {:five, :five_payload}}
+    assert :sys.get_state(pid).exposed_state == %{last: {:five, :five_payload}}
   end
 
-  test "ordinary handle_info receives external messages with Solve context and rebroadcasts exposed state" do
+  test "ordinary handle_info receives external messages with Solve context and refreshes exposure" do
     assert {:ok, publisher} = ExternalPublisher.start_link()
 
     callbacks = %{audit: :enabled}
@@ -374,7 +374,7 @@ defmodule Solve.ControllerTest do
 
     assert_receive {:handle_info_init, %{source: %{value: 10}}, ^params}
 
-    assert Solve.Controller.subscribe(pid) == %{
+    assert :sys.get_state(pid).exposed_state == %{
              count: 1,
              messages: [],
              source: %{value: 10}
@@ -386,42 +386,34 @@ defmodule Solve.ControllerTest do
                     %{source: %{value: 10}}, ^callbacks, ^params},
                    100
 
-    assert_receive %Solve.Message{
-      type: :update,
-      payload: %Solve.Update{
-        app: :app,
-        controller_name: :handle_info,
-        exposed_state: %{
-          count: 3,
-          messages: [{:external_increment, 2}],
-          source: %{value: 10}
-        }
-      }
-    }
-
-    assert Solve.Controller.subscribe(pid) == %{
+    assert :sys.get_state(pid).exposed_state == %{
              count: 3,
              messages: [{:external_increment, 2}],
              source: %{value: 10}
            }
   end
 
-  test "handle_info/2 returns Solve state directly for non-Solve messages" do
+  defmodule MessageApp do
+    use Solve
+    @impl true
+    def controllers do
+      [
+        controller!(
+          name: :handle_info_two,
+          module: HandleInfoArityTwoController,
+          params: & &1.app_params
+        ),
+        controller!(name: :static, module: StaticExposeController)
+      ]
+    end
+  end
+
+  test "handle_info/2 publishes exposure changes to a named subscriber" do
     assert {:ok, publisher} = ExternalPublisher.start_link()
-
     params = %{initial: 2, publisher: publisher, test_pid: self()}
-
-    assert {:ok, pid} =
-             HandleInfoArityTwoController.start_link(
-               solve_app: :app,
-               controller_name: :handle_info_two,
-               params: params,
-               dependencies: %{},
-               callbacks: %{}
-             )
-
+    app = start_supervised!({MessageApp, name: nil, params: params})
     assert_receive {:handle_info_two_init, %{}, ^params}
-    assert Solve.Controller.subscribe(pid) == %{count: 2}
+    assert Solve.subscribe(app, :handle_info_two) == %{count: 2}
 
     assert :ok = ExternalPublisher.publish(publisher, {:external_increment, 3})
 
@@ -430,13 +422,13 @@ defmodule Solve.ControllerTest do
     assert_receive %Solve.Message{
       type: :update,
       payload: %Solve.Update{
-        app: :app,
+        app: ^app,
         controller_name: :handle_info_two,
         exposed_state: %{count: 5}
       }
     }
 
-    assert Solve.Controller.subscribe(pid) == %{count: 5}
+    assert Solve.subscribe(app, :handle_info_two) == %{count: 5}
   end
 
   test "direct solve_event messages stay reserved when controller defines handle_info" do
@@ -453,18 +445,11 @@ defmodule Solve.ControllerTest do
              )
 
     assert_receive {:handle_info_init, %{source: nil}, ^params}
-    assert Solve.Controller.subscribe(pid) == %{count: 2, messages: [], source: nil}
+    assert :sys.get_state(pid).exposed_state == %{count: 2, messages: [], source: nil}
 
     send(pid, {:solve_event, :increment, 3})
 
-    assert_receive %Solve.Message{
-      type: :update,
-      payload: %Solve.Update{
-        app: :app,
-        controller_name: :handle_info,
-        exposed_state: %{count: 5, messages: [], source: nil}
-      }
-    }
+    assert %{count: 5, messages: [], source: nil} = :sys.get_state(pid).exposed_state
 
     refute_receive {:handle_info_args, {:solve_event, :increment, 3}, _, _, _, _}, 50
   end
@@ -483,18 +468,11 @@ defmodule Solve.ControllerTest do
              )
 
     assert_receive {:handle_info_init, %{source: nil}, ^params}
-    assert Solve.Controller.subscribe(pid) == %{count: 0, messages: [], source: nil}
+    assert :sys.get_state(pid).exposed_state == %{count: 0, messages: [], source: nil}
 
     send(pid, Solve.Message.update(:app, :source, %{value: 42}))
 
-    assert_receive %Solve.Message{
-      type: :update,
-      payload: %Solve.Update{
-        app: :app,
-        controller_name: :handle_info,
-        exposed_state: %{count: 0, messages: [], source: %{value: 42}}
-      }
-    }
+    assert %{count: 0, messages: [], source: %{value: 42}} = :sys.get_state(pid).exposed_state
 
     refute_receive {:handle_info_args, %Solve.Message{}, _, _, _, _}, 50
   end
@@ -513,7 +491,7 @@ defmodule Solve.ControllerTest do
              )
 
     assert_receive {:handle_info_init, %{source: nil}, ^params}
-    assert Solve.Controller.subscribe(pid) == %{count: 0, messages: [], source: nil}
+    assert :sys.get_state(pid).exposed_state == %{count: 0, messages: [], source: nil}
 
     send(pid, Solve.Message.dispatch(:app, :handle_info, :increment, 4))
 
@@ -522,7 +500,7 @@ defmodule Solve.ControllerTest do
     refute_receive {:handle_info_args, %Solve.Message{}, _, _, _, _}, 50
     refute_receive {:handle_info_args, %Solve.DependencyUpdate{}, _, _, _, _}, 50
 
-    assert Solve.Controller.subscribe(pid) == %{count: 0, messages: [], source: nil}
+    assert :sys.get_state(pid).exposed_state == %{count: 0, messages: [], source: nil}
   end
 
   test "unrelated DOWN messages fall through to controller handle_info" do
@@ -540,7 +518,7 @@ defmodule Solve.ControllerTest do
              )
 
     assert_receive {:handle_info_init, %{source: nil}, ^params}
-    assert Solve.Controller.subscribe(pid) == %{count: 0, messages: [], source: nil}
+    assert :sys.get_state(pid).exposed_state == %{count: 0, messages: [], source: nil}
 
     Process.exit(monitored, :shutdown)
 
@@ -548,21 +526,14 @@ defmodule Solve.ControllerTest do
                     %{count: 0}, %{source: nil}, ^callbacks, ^params},
                    100
 
-    assert_receive %Solve.Message{
-      type: :update,
-      payload: %Solve.Update{
-        app: :app,
-        controller_name: :handle_info,
-        exposed_state: %{
-          count: 0,
-          messages: [{:DOWN, _, :process, ^monitored, :shutdown}],
-          source: nil
-        }
-      }
-    }
+    assert %{
+             count: 0,
+             messages: [{:DOWN, _, :process, ^monitored, :shutdown}],
+             source: nil
+           } = :sys.get_state(pid).exposed_state
   end
 
-  test "subscribe/2 returns the current exposed state using default expose/3" do
+  test "default expose/3 returns the initial user state" do
     params = %{initial: 2, test_pid: self()}
     callbacks = %{audit: fn _ -> :ok end}
 
@@ -576,66 +547,7 @@ defmodule Solve.ControllerTest do
              )
 
     assert_receive {:counter_init, %{}, ^params}
-    assert Solve.Controller.subscribe(pid) == %{count: 2}
-  end
-
-  test "subscribe_with/3 returns current exposed state and sends encoded updates" do
-    params = %{initial: 2, test_pid: self()}
-
-    assert {:ok, pid} =
-             CounterController.start_link(
-               solve_app: :app,
-               controller_name: :counter,
-               params: params,
-               dependencies: %{},
-               callbacks: %{}
-             )
-
-    assert_receive {:counter_init, %{}, ^params}
-
-    assert {:ok, %{count: 2}, subscription_ref} =
-             Solve.Controller.subscribe_with(pid, self(), fn exposed_state ->
-               {:encoded_counter_update, exposed_state}
-             end)
-
-    assert is_reference(subscription_ref)
-
-    assert :ok = Solve.Controller.dispatch(pid, :increment, 1)
-
-    assert_receive {:encoded_counter_update, %{count: 3}}
-  end
-
-  test "unsubscribe/2 removes only the targeted internal subscription" do
-    params = %{initial: 1, test_pid: self()}
-
-    assert {:ok, pid} =
-             CounterController.start_link(
-               solve_app: :app,
-               controller_name: :counter,
-               params: params,
-               dependencies: %{},
-               callbacks: %{}
-             )
-
-    assert_receive {:counter_init, %{}, ^params}
-
-    assert {:ok, %{count: 1}, first_ref} =
-             Solve.Controller.subscribe_with(pid, self(), fn exposed_state ->
-               {:first_counter_update, exposed_state}
-             end)
-
-    assert {:ok, %{count: 1}, second_ref} =
-             Solve.Controller.subscribe_with(pid, self(), fn exposed_state ->
-               {:second_counter_update, exposed_state}
-             end)
-
-    assert first_ref != second_ref
-    assert :ok = Solve.Controller.unsubscribe(pid, first_ref)
-
-    assert :ok = Solve.Controller.dispatch(pid, :increment, 1)
-
-    refute_receive {:first_counter_update, _}, 50
-    assert_receive {:second_counter_update, %{count: 2}}
+    assert :sys.get_state(pid).exposed_state == %{count: 2}
   end
 
   test "dispatch/3 passes payload, state, dependencies, callbacks, and init params to events" do
@@ -652,16 +564,13 @@ defmodule Solve.ControllerTest do
              )
 
     assert_receive {:counter_init, %{source: %{value: 10}}, ^params}
-    assert Solve.Controller.subscribe(pid) == %{count: 3}
+    assert :sys.get_state(pid).exposed_state == %{count: 3}
 
     assert :ok = Solve.Controller.dispatch(pid, :increment, 4)
 
     assert_receive {:increment_args, 4, %{count: 3}, %{source: %{value: 10}}, ^callbacks, ^params}
 
-    assert_receive %Solve.Message{
-      type: :update,
-      payload: %Solve.Update{app: :app, controller_name: :counter, exposed_state: %{count: 7}}
-    }
+    assert %{count: 7} = :sys.get_state(pid).exposed_state
   end
 
   test "direct solve_event messages invoke controller events" do
@@ -678,16 +587,13 @@ defmodule Solve.ControllerTest do
              )
 
     assert_receive {:counter_init, %{source: %{value: 10}}, ^params}
-    assert Solve.Controller.subscribe(pid) == %{count: 3}
+    assert :sys.get_state(pid).exposed_state == %{count: 3}
 
     send(pid, {:solve_event, :increment, 4})
 
     assert_receive {:increment_args, 4, %{count: 3}, %{source: %{value: 10}}, ^callbacks, ^params}
 
-    assert_receive %Solve.Message{
-      type: :update,
-      payload: %Solve.Update{app: :app, controller_name: :counter, exposed_state: %{count: 7}}
-    }
+    assert %{count: 7} = :sys.get_state(pid).exposed_state
   end
 
   test "direct solve_event messages use empty map payload when omitted" do
@@ -700,7 +606,7 @@ defmodule Solve.ControllerTest do
                callbacks: %{}
              )
 
-    assert Solve.Controller.subscribe(pid) == %{mode: :stable}
+    assert :sys.get_state(pid).exposed_state == %{mode: :stable}
 
     send(pid, {:solve_event, :flip})
 
@@ -720,7 +626,7 @@ defmodule Solve.ControllerTest do
              )
 
     assert_receive {:counter_init, %{source: %{value: 10}}, ^params}
-    assert Solve.Controller.subscribe(pid) == %{count: 3}
+    assert :sys.get_state(pid).exposed_state == %{count: 3}
 
     assert :ok = Solve.Controller.update_callbacks(pid, %{audit: :updated})
     assert :ok = Solve.Controller.dispatch(pid, :increment, 4)
@@ -730,10 +636,7 @@ defmodule Solve.ControllerTest do
 
     refute_receive {:counter_init, _, _}, 50
 
-    assert_receive %Solve.Message{
-      type: :update,
-      payload: %Solve.Update{app: :app, controller_name: :counter, exposed_state: %{count: 7}}
-    }
+    assert %{count: 7} = :sys.get_state(pid).exposed_state
   end
 
   test "init stops when params are falsy" do
@@ -761,18 +664,11 @@ defmodule Solve.ControllerTest do
 
     assert_receive {:derived_init, %{source: nil}}
 
-    assert Solve.Controller.subscribe(pid) == %{state: :ready, source: nil, tag: :demo}
+    assert :sys.get_state(pid).exposed_state == %{state: :ready, source: nil, tag: :demo}
 
     send(pid, Solve.Message.update(:app, :source, %{value: 42}))
 
-    assert_receive %Solve.Message{
-      type: :update,
-      payload: %Solve.Update{
-        app: :app,
-        controller_name: :derived,
-        exposed_state: %{state: :ready, source: %{value: 42}, tag: :demo}
-      }
-    }
+    assert %{state: :ready, source: %{value: 42}, tag: :demo} = :sys.get_state(pid).exposed_state
 
     refute_receive {:derived_init, _}
   end
@@ -790,18 +686,11 @@ defmodule Solve.ControllerTest do
              )
 
     assert_receive {:derived_init, %{source: nil}}
-    assert Solve.Controller.subscribe(pid) == %{state: :ready, source: nil, tag: :demo}
+    assert :sys.get_state(pid).exposed_state == %{state: :ready, source: nil, tag: :demo}
 
     send(pid, %Solve.DependencyUpdate{app: :app, key: :source, op: :replace, value: %{value: 42}})
 
-    assert_receive %Solve.Message{
-      type: :update,
-      payload: %Solve.Update{
-        app: :app,
-        controller_name: :derived,
-        exposed_state: %{state: :ready, source: %{value: 42}, tag: :demo}
-      }
-    }
+    assert %{state: :ready, source: %{value: 42}, tag: :demo} = :sys.get_state(pid).exposed_state
   end
 
   test "dependency update :collection_put inserts or replaces one item" do
@@ -817,7 +706,7 @@ defmodule Solve.ControllerTest do
              )
 
     assert_receive {:collection_dependency_init, %{columns: %Collection{ids: [], items: %{}}}}
-    assert Solve.Controller.subscribe(pid) == %{state: :ready, columns: Collection.empty()}
+    assert :sys.get_state(pid).exposed_state == %{state: :ready, columns: Collection.empty()}
 
     send(pid, %Solve.DependencyUpdate{
       app: :app,
@@ -827,17 +716,10 @@ defmodule Solve.ControllerTest do
       value: %{title: "Doing"}
     })
 
-    assert_receive %Solve.Message{
-      type: :update,
-      payload: %Solve.Update{
-        app: :app,
-        controller_name: :collection_dep,
-        exposed_state: %{
-          state: :ready,
-          columns: %Collection{ids: [2], items: %{2 => %{title: "Doing"}}}
-        }
-      }
-    }
+    assert %{
+             state: :ready,
+             columns: %Collection{ids: [2], items: %{2 => %{title: "Doing"}}}
+           } = :sys.get_state(pid).exposed_state
 
     send(pid, %Solve.DependencyUpdate{
       app: :app,
@@ -847,17 +729,10 @@ defmodule Solve.ControllerTest do
       value: %{title: "In Progress"}
     })
 
-    assert_receive %Solve.Message{
-      type: :update,
-      payload: %Solve.Update{
-        app: :app,
-        controller_name: :collection_dep,
-        exposed_state: %{
-          state: :ready,
-          columns: %Collection{ids: [2], items: %{2 => %{title: "In Progress"}}}
-        }
-      }
-    }
+    assert %{
+             state: :ready,
+             columns: %Collection{ids: [2], items: %{2 => %{title: "In Progress"}}}
+           } = :sys.get_state(pid).exposed_state
   end
 
   test "dependency update :collection_delete removes one item" do
@@ -878,21 +753,14 @@ defmodule Solve.ControllerTest do
              )
 
     assert_receive {:collection_dependency_init, %{columns: ^initial_columns}}
-    assert Solve.Controller.subscribe(pid) == %{state: :ready, columns: initial_columns}
+    assert :sys.get_state(pid).exposed_state == %{state: :ready, columns: initial_columns}
 
     send(pid, %Solve.DependencyUpdate{app: :app, key: :columns, op: :collection_delete, id: 1})
 
-    assert_receive %Solve.Message{
-      type: :update,
-      payload: %Solve.Update{
-        app: :app,
-        controller_name: :collection_dep,
-        exposed_state: %{
-          state: :ready,
-          columns: %Collection{ids: [2], items: %{2 => %{title: "Doing"}}}
-        }
-      }
-    }
+    assert %{
+             state: :ready,
+             columns: %Collection{ids: [2], items: %{2 => %{title: "Doing"}}}
+           } = :sys.get_state(pid).exposed_state
   end
 
   test "dependency update :collection_reorder updates ids and preserves items" do
@@ -913,7 +781,7 @@ defmodule Solve.ControllerTest do
              )
 
     assert_receive {:collection_dependency_init, %{columns: ^initial_columns}}
-    assert Solve.Controller.subscribe(pid) == %{state: :ready, columns: initial_columns}
+    assert :sys.get_state(pid).exposed_state == %{state: :ready, columns: initial_columns}
 
     send(pid, %Solve.DependencyUpdate{
       app: :app,
@@ -922,20 +790,13 @@ defmodule Solve.ControllerTest do
       ids: [1, 2]
     })
 
-    assert_receive %Solve.Message{
-      type: :update,
-      payload: %Solve.Update{
-        app: :app,
-        controller_name: :collection_dep,
-        exposed_state: %{
-          state: :ready,
-          columns: %Collection{
-            ids: [1, 2],
-            items: %{1 => %{title: "Todo"}, 2 => %{title: "Doing"}}
-          }
-        }
-      }
-    }
+    assert %{
+             state: :ready,
+             columns: %Collection{
+               ids: [1, 2],
+               items: %{1 => %{title: "Todo"}, 2 => %{title: "Doing"}}
+             }
+           } = :sys.get_state(pid).exposed_state
   end
 
   test "undeclared events are logged and discarded" do
@@ -951,7 +812,7 @@ defmodule Solve.ControllerTest do
              )
 
     assert_receive {:counter_init, %{}, ^params}
-    assert Solve.Controller.subscribe(pid) == %{count: 5}
+    assert :sys.get_state(pid).exposed_state == %{count: 5}
 
     log =
       capture_log(fn ->
@@ -961,90 +822,16 @@ defmodule Solve.ControllerTest do
 
     assert log =~ "discarding undeclared Solve controller event :unknown for :counter"
 
-    refute_receive %Solve.Message{
-      type: :update,
-      payload: %Solve.Update{app: :app, controller_name: :counter, exposed_state: _}
-    }
-
-    assert Solve.Controller.subscribe(pid) == %{count: 5}
+    assert %{revision: 0, exposed_state: %{count: 5}} = :sys.get_state(pid)
   end
 
   test "state changes that do not affect expose/3 are not rebroadcast" do
-    assert {:ok, pid} =
-             StaticExposeController.start_link(
-               solve_app: :app,
-               controller_name: :static,
-               params: %{ok: true},
-               dependencies: %{},
-               callbacks: %{}
-             )
-
-    assert Solve.Controller.subscribe(pid) == %{mode: :stable}
-    assert :ok = Solve.Controller.dispatch(pid, :flip, :ignored)
-    :sys.get_state(pid)
-
-    refute_receive %Solve.Message{
-      type: :update,
-      payload: %Solve.Update{app: :app, controller_name: :static, exposed_state: _}
-    }
-  end
-
-  test "dead subscribers are removed from the controller state" do
-    params = %{initial: 1, test_pid: self()}
-
-    assert {:ok, pid} =
-             CounterController.start_link(
-               solve_app: :app,
-               controller_name: :counter,
-               params: params,
-               dependencies: %{},
-               callbacks: %{}
-             )
-
-    assert_receive {:counter_init, %{}, ^params}
-
-    subscriber = spawn(fn -> Process.sleep(:infinity) end)
-
-    assert Solve.Controller.subscribe(pid, subscriber) == %{count: 1}
-
-    Process.exit(subscriber, :shutdown)
-    Process.sleep(10)
-
-    state = :sys.get_state(pid)
-    assert state.subscribers == %{}
-  end
-
-  test "dead internal subscribers are removed from the controller state" do
-    params = %{initial: 1, test_pid: self()}
-
-    assert {:ok, pid} =
-             CounterController.start_link(
-               solve_app: :app,
-               controller_name: :counter,
-               params: params,
-               dependencies: %{},
-               callbacks: %{}
-             )
-
-    assert_receive {:counter_init, %{}, ^params}
-
-    subscriber = spawn(fn -> Process.sleep(:infinity) end)
-
-    assert {:ok, %{count: 1}, _first_ref} =
-             Solve.Controller.subscribe_with(pid, subscriber, fn exposed_state ->
-               {:first_internal_update, exposed_state}
-             end)
-
-    assert {:ok, %{count: 1}, _second_ref} =
-             Solve.Controller.subscribe_with(pid, subscriber, fn exposed_state ->
-               {:second_internal_update, exposed_state}
-             end)
-
-    Process.exit(subscriber, :shutdown)
-    Process.sleep(10)
-
-    state = :sys.get_state(pid)
-    assert state.subscribers == %{}
+    app = start_supervised!({MessageApp, name: nil, params: false})
+    assert Solve.subscribe(app, :static) == %{mode: :stable}
+    assert :ok = Solve.dispatch(app, :static, :flip, :ignored)
+    assert Solve.subscribe(app, :static) == %{mode: :stable}
+    assert :sys.get_state(Solve.TestRuntime.worker(app, :static)).state == :second
+    refute_received %Solve.Message{}
   end
 
   defp unique_module_name(prefix) do

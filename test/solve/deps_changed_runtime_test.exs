@@ -135,10 +135,10 @@ defmodule Solve.DepsChangedRuntimeTest do
     end
   end
 
-  test "initial handshake does not double count; aliases and local state survive updates" do
+  test "initial seed does not double count; aliases and local state survive updates" do
     app = start_app(Chain)
-    derived = Solve.controller_pid(app, :derived)
-    source = Solve.controller_pid(app, :source)
+    derived = Solve.TestRuntime.worker(app, :derived)
+    source = Solve.TestRuntime.worker(app, :source)
     await_binding(app, :derived, :input, :source)
 
     assert Solve.subscribe(app, :derived) == %{
@@ -152,44 +152,44 @@ defmodule Solve.DepsChangedRuntimeTest do
     refute_received {:derived_change, ^derived, _}
 
     Controller.dispatch(derived, :mark, :kept)
-    Controller.subscribe(derived)
+    :sys.get_state(derived)
     set(source, 2)
     eventually(fn -> Solve.subscribe(app, :derived).dependencies == %{input: %{value: 2}} end)
     assert Solve.subscribe(app, :derived).calls == 2
     assert Solve.subscribe(app, :derived).local == :kept
-    assert Solve.controller_pid(app, :derived) == derived
+    assert Solve.TestRuntime.worker(app, :derived) == derived
     refute_received {:derived_init, ^derived}
   end
 
   test "same-valued source replacement skips the hook, but stopped values and recovery change it" do
     app = start_app(Chain)
-    derived = Solve.controller_pid(app, :derived)
-    old_source = Solve.controller_pid(app, :source)
-    set(Solve.controller_pid(app, :settings), %{enabled: true, seed: 1, token: 1})
-    eventually(fn -> Solve.controller_pid(app, :source) not in [nil, old_source] end)
+    derived = Solve.TestRuntime.worker(app, :derived)
+    old_source = Solve.TestRuntime.worker(app, :source)
+    set(Solve.TestRuntime.worker(app, :settings), %{enabled: true, seed: 1, token: 1})
+    eventually(fn -> Solve.TestRuntime.worker(app, :source) not in [nil, old_source] end)
     await_binding(app, :derived, :input, :source)
     assert Solve.subscribe(app, :derived).calls == 1
 
-    set(Solve.controller_pid(app, :settings), %{enabled: false, seed: 1, token: 1})
+    set(Solve.TestRuntime.worker(app, :settings), %{enabled: false, seed: 1, token: 1})
     eventually(fn -> Solve.subscribe(app, :derived).dependencies == %{input: nil} end)
     assert Solve.subscribe(app, :derived).calls == 2
-    set(Solve.controller_pid(app, :settings), %{enabled: true, seed: 8, token: 1})
+    set(Solve.TestRuntime.worker(app, :settings), %{enabled: true, seed: 8, token: 1})
     eventually(fn -> Solve.subscribe(app, :derived).dependencies == %{input: %{value: 8}} end)
     assert Solve.subscribe(app, :derived).calls == 3
-    assert Solve.controller_pid(app, :derived) == derived
+    assert Solve.TestRuntime.worker(app, :derived) == derived
   end
 
   test "changed params replace the controller and initialize derived state from the current snapshot" do
     app = start_app(ChangingParams)
-    before = Solve.controller_pid(app, :derived)
-    set(Solve.controller_pid(app, :source), 2)
+    before = Solve.TestRuntime.worker(app, :derived)
+    set(Solve.TestRuntime.worker(app, :source), 2)
     eventually(fn -> Solve.subscribe(app, :derived).dependencies == %{source: %{value: 2}} end)
     assert Solve.subscribe(app, :derived).calls == 2
-    assert Solve.controller_pid(app, :derived) == before
+    assert Solve.TestRuntime.worker(app, :derived) == before
     Controller.dispatch(before, :mark, :old_state)
-    Controller.subscribe(before)
-    set(Solve.controller_pid(app, :source), 21)
-    eventually(fn -> Solve.controller_pid(app, :derived) not in [nil, before] end)
+    :sys.get_state(before)
+    set(Solve.TestRuntime.worker(app, :source), 21)
+    eventually(fn -> Solve.TestRuntime.worker(app, :derived) not in [nil, before] end)
     await_binding(app, :derived, :source, :source)
 
     assert Solve.subscribe(app, :derived) == %{
@@ -202,11 +202,11 @@ defmodule Solve.DepsChangedRuntimeTest do
   @tag :capture_log
   test "a restarted dependent rebuilds rather than carrying its old accumulator" do
     app = start_app(Chain)
-    before = Solve.controller_pid(app, :derived)
-    set(Solve.controller_pid(app, :source), 9)
+    before = Solve.TestRuntime.worker(app, :derived)
+    set(Solve.TestRuntime.worker(app, :source), 9)
     eventually(fn -> Solve.subscribe(app, :derived).calls == 2 end)
     Process.exit(before, :kill)
-    eventually(fn -> Solve.controller_pid(app, :derived) not in [nil, before] end)
+    eventually(fn -> Solve.TestRuntime.worker(app, :derived) not in [nil, before] end)
     await_binding(app, :derived, :input, :source)
 
     assert Solve.subscribe(app, :derived) == %{
@@ -222,7 +222,7 @@ defmodule Solve.DepsChangedRuntimeTest do
     app = start_app(Items, %{items: [first, second]})
     assert columns(app, :all).ids == [1, 2]
     assert columns(app, :visible).ids == [1]
-    set(Solve.controller_pid(app, {:items, 2}), %{number: 21, visible?: true})
+    set(Solve.TestRuntime.worker(app, {:items, 2}), %{number: 21, visible?: true})
     eventually(fn -> columns(app, :visible).ids == [1, 2] end)
 
     assert %Collection{
@@ -230,13 +230,13 @@ defmodule Solve.DepsChangedRuntimeTest do
              items: %{1 => %{value: %{number: 10}}, 2 => %{value: %{number: 21}}}
            } = columns(app, :all)
 
-    set(Solve.controller_pid(app, :catalog), [second, first])
+    set(Solve.TestRuntime.worker(app, :catalog), [second, first])
 
     eventually(fn ->
       columns(app, :all).ids == [2, 1] and columns(app, :visible).ids == [2, 1]
     end)
 
-    set(Solve.controller_pid(app, :catalog), [first])
+    set(Solve.TestRuntime.worker(app, :catalog), [first])
     eventually(fn -> columns(app, :all).ids == [1] and columns(app, :visible).ids == [1] end)
     assert Map.keys(columns(app, :all).items) == [1]
   end
@@ -244,12 +244,26 @@ defmodule Solve.DepsChangedRuntimeTest do
   test "collection route-only changes advance the fence without rerunning the hook" do
     value = %{number: 10, visible?: true}
     app = start_app(Items, %{items: [{1, %{value: value, token: 0}}]})
-    old = Solve.controller_pid(app, {:items, 1})
-    set(Solve.controller_pid(app, :catalog), [{1, %{value: value, token: 1}}])
-    eventually(fn -> Solve.controller_pid(app, {:items, 1}) not in [nil, old] end)
+    old = Solve.TestRuntime.worker(app, {:items, 1})
+    assert %Collection{ids: [1]} = Solve.subscribe(app, :items)
+    set(Solve.TestRuntime.worker(app, :catalog), [{1, %{value: value, token: 1}}])
+
+    # The successor is routable before its membership has committed. Check
+    # the published revision, not a snapshot possibly taken in that gap.
+    assert_receive %Solve.Message{
+                     payload: %{
+                       controller_name: :items,
+                       exposed_state: {:membership, [1], %{1 => %{pid: next}}},
+                       version: version
+                     }
+                   },
+                   1000
+
+    assert is_pid(next) and next != old
 
     for target <- [:all, :visible] do
-      await_binding(app, target, :columns, :items)
+      pid = Solve.TestRuntime.worker(app, target)
+      eventually(fn -> :sys.get_state(pid).dependency_versions.columns == version end)
       assert Solve.subscribe(app, target).calls == 1
     end
   end
@@ -258,16 +272,16 @@ defmodule Solve.DepsChangedRuntimeTest do
   test "initial and later hook failures use existing restart handling without partial exposure" do
     counter = start_supervised!({Agent, fn -> 0 end})
     app = start_app(FailingGraph, %{counter: counter, fail_on: [1, 3]})
-    before = Solve.controller_pid(app, :derived)
+    before = Solve.TestRuntime.worker(app, :derived)
     assert Agent.get(counter, & &1) == 2
     assert Solve.subscribe(app, :derived) == %{calls: 1, dependencies: %{source: %{value: 1}}}
-    set(Solve.controller_pid(app, :source), 2)
+    set(Solve.TestRuntime.worker(app, :source), 2)
 
     assert_receive %Solve.Message{
       payload: %Solve.Update{controller_name: :derived, exposed_state: nil}
     }
 
-    eventually(fn -> Solve.controller_pid(app, :derived) not in [nil, before] end)
+    eventually(fn -> Solve.TestRuntime.worker(app, :derived) not in [nil, before] end)
 
     eventually(fn ->
       Solve.subscribe(app, :derived) == %{calls: 1, dependencies: %{source: %{value: 2}}}
@@ -298,12 +312,12 @@ defmodule Solve.DepsChangedRuntimeTest do
 
   defp set(pid, value) do
     Controller.dispatch(pid, :set, value)
-    Controller.subscribe(pid)
+    :sys.get_state(pid)
   end
 
   defp await_binding(app, target, key, source) do
     version = Solve.subscribe_snapshot(app, source).version
-    pid = Solve.controller_pid(app, target)
+    pid = Solve.TestRuntime.worker(app, target)
     eventually(fn -> :sys.get_state(pid).dependency_versions[key] == version end)
   end
 

@@ -75,59 +75,6 @@ defmodule Solve.OptimizationTest do
     end
   end
 
-  defmodule RaceSource do
-    use Solve.Controller, events: [:set]
-    @impl true
-    def init(_, _), do: %{pid: self(), value: 0}
-    def set(value, state), do: %{state | value: value}
-  end
-
-  defmodule RaceSink do
-    use Solve.Controller
-    @impl true
-    def init(_, %{left: %{pid: pid, value: 0}, right: %{value: 0}}) do
-      # The coordinator is waiting for this child, so only the upcoming live
-      # handshakes can observe this revision before the subscriptions exist.
-      Controller.dispatch(pid, :set, 1)
-      :sys.get_state(pid)
-      %{}
-    end
-  end
-
-  defmodule StartupRace do
-    use Solve
-    @impl true
-    def controllers do
-      [
-        controller!(name: :source, module: RaceSource),
-        controller!(name: :sink, module: RaceSink, dependencies: [left: :source, right: :source])
-      ]
-    end
-  end
-
-  defmodule Refuses do
-    use Solve.Controller
-    @impl true
-    def init(_params, _dependencies), do: %{attempts: 0, accept?: false}
-    defoverridable handle_call: 3
-    @impl true
-    def handle_call({:subscribe_dependency, _, _} = message, from, state) do
-      state = update_in(state.state.attempts, &(&1 + 1))
-      if state.state.accept?, do: super(message, from, state), else: {:reply, :failed, state}
-    end
-
-    def handle_call(message, from, state), do: super(message, from, state)
-  end
-
-  defmodule RetryGraph do
-    use Solve
-    @impl true
-    def controllers do
-      Enum.map([:a, :b, :c], &controller!(name: &1, module: Refuses)) ++
-        [controller!(name: :sink, module: Item, dependencies: [:a, :b, :c])]
-    end
-  end
-
   defmodule HookMacro do
     defmacro __using__(_opts) do
       quote do
@@ -181,18 +128,18 @@ defmodule Solve.OptimizationTest do
              end)
 
     macro = start_supervised!({MacroHook, params: true})
-    assert Controller.subscribe(macro).value == 1
+    assert :sys.get_state(macro).exposed_state.value == 1
     send(macro, DependencyUpdate.replace(nil, :source, 1))
-    assert Controller.subscribe(macro).value == 2
+    assert :sys.get_state(macro).exposed_state.value == 2
     super = start_supervised!({SuperHook, params: true})
-    assert Controller.subscribe(super).value == 0
+    assert :sys.get_state(super).exposed_state.value == 0
     send(super, DependencyUpdate.replace(nil, :special, true))
-    assert Controller.subscribe(super).value == 42
+    assert :sys.get_state(super).exposed_state.value == 42
 
     late = start_supervised!({LateHook, params: true})
-    assert Controller.subscribe(late).value == 1
+    assert :sys.get_state(late).exposed_state.value == 1
     send(late, DependencyUpdate.replace(nil, :source, 1))
-    assert Controller.subscribe(late).value == 2
+    assert :sys.get_state(late).exposed_state.value == 2
   end
 
   test "event dispatch does not scan the public event list" do
@@ -273,25 +220,25 @@ defmodule Solve.OptimizationTest do
              end)
   end
 
-  test "Lookup reuses event maps on edits and reorders but replaces changed routes" do
+  test "Lookup preserves event bindings across edits, reorders and continuous replacement" do
     entries = [{1, true}, {1.0, true}, {2, true}]
     app = start_supervised!({Recollect, name: nil, params: entries})
-    catalog = Solve.controller_pid(app, :catalog)
+    catalog = Solve.TestRuntime.worker(app, :catalog)
     original = Lookup.collection(app, :rows)
-    row = Solve.controller_pid(app, {:rows, 1})
+    row = Solve.TestRuntime.worker(app, {:rows, 1})
     Controller.dispatch(row, :set, 7)
-    edited = accept_rows(app, 0)
+    edited = accept_rows(app)
     assert edited.items[1].value == 7
     assert edited.items[1].events_ == original.items[1].events_
 
     Controller.dispatch(catalog, :set, {1, Enum.reverse(entries)})
-    reordered = accept_rows(app, 0)
+    reordered = accept_rows(app)
     assert reordered.ids === [2, 1.0, 1]
     assert reordered.items === edited.items
 
     Controller.dispatch(catalog, :set, {2, [{2, true}, {1.0, :replacement}, {1, true}]})
-    replaced = accept_rows(app, 1)
-    refute replaced.items[1.0].events_ == original.items[1.0].events_
+    replaced = accept_rows(app)
+    assert replaced.items[1.0].events_ == original.items[1.0].events_
     assert replaced.items[1] === edited.items[1]
   end
 
@@ -303,7 +250,8 @@ defmodule Solve.OptimizationTest do
     changed = %{initial | events: [:set, :reset], version: {generation, revision + 1}}
     assert %{^app => _} = Lookup.handle_message(Solve.Update.message(changed))
     current = Lookup.collection(app, :rows)
-    assert current.items[1].events_.reset == {initial.routes[1], {:solve_event, :reset}}
+    {manager, 1, ref} = initial.event_route[1]
+    assert current.items[1].events_.reset == {manager, {:solve_event, {1, ref, :reset}}}
     assert Lookup.handle_message(Solve.Update.message(initial)) == %{}
 
     invalid = put_in(changed.exposed_state.items[2], %{events_: %{}})
@@ -315,7 +263,13 @@ defmodule Solve.OptimizationTest do
 
     assert Lookup.collection(app, :rows) === current
 
-    missing = %{changed | version: next.version, routes: Map.delete(changed.routes, 1)}
+    missing = %{
+      changed
+      | version: next.version,
+        routes: Map.delete(changed.routes, 1),
+        event_route: Map.delete(changed.event_route, 1)
+    }
+
     assert %{^app => _} = Lookup.handle_message(Solve.Update.message(missing))
     assert Lookup.collection(app, :rows).items[1].events_ == %{}
     empty = %{changed | version: {generation, revision + 3}, events: []}
@@ -334,7 +288,7 @@ defmodule Solve.OptimizationTest do
     assert :ok = Lookup.unsubscribe(name, {:rows, 1})
     refute Lookup.Recovery.visible?(app, {:rows, 1})
     assert Lookup.Recovery.visible?(app, {:rows, 1.0})
-    Controller.dispatch(Solve.controller_pid(app, {:rows, 1.0}), :set, 7)
+    Controller.dispatch(Solve.TestRuntime.worker(app, {:rows, 1.0}), :set, 7)
     assert_receive %Solve.Message{payload: %{controller_name: {:rows, 1.0}}} = msg, 1_000
 
     patterns = [{Lookup.Recovery, :bindings, 0}, {Lookup.Recovery, :store, 1}]
@@ -361,119 +315,6 @@ defmodule Solve.OptimizationTest do
     assert Lookup.status(app) == {:connected, app}
   end
 
-  test "projection is reused during startup and updates; literal inactive targets never filter" do
-    patterns = [{Graph, :keep, 2}, {Graph, :inactive_filter, 2}]
-    assert {app, [10, 0]} = counts(patterns, fn -> start_supervised!({Graph, name: nil}) end)
-    child = Solve.controller_pid(app, {:items, 1})
-
-    assert {_, [10, 0]} =
-             counts(patterns, fn ->
-               Controller.dispatch(child, :set, 7)
-               :sys.get_state(child)
-               :sys.get_state(app)
-               assert Solve.subscribe(app, :sum).sum == 7
-             end)
-  end
-
-  @tag :capture_log
-  test "initial and restarted sinks receive no duplicate seed messages" do
-    patterns = [
-      {Solve.Runtime, :dependency_message, 3},
-      {Controller, :__handle_dependency_update_message__, 2}
-    ]
-
-    assert {{app, original}, [0, 0]} =
-             counts(patterns, fn ->
-               app = start_supervised!({Graph, name: nil})
-               sink = Solve.controller_pid(app, :sum)
-               assert :sys.get_state(sink).dependencies.inactive == nil
-               {app, sink}
-             end)
-
-    assert {replacement, [0, 0]} =
-             counts(patterns, fn ->
-               Process.exit(original, :kill)
-               await(fn -> Solve.controller_pid(app, :sum) not in [nil, original] end)
-               sink = Solve.controller_pid(app, :sum)
-               assert :sys.get_state(sink).dependencies.items.ids == Enum.to_list(1..10)
-               sink
-             end)
-
-    state = :sys.get_state(app)
-    versions = :sys.get_state(replacement).dependency_versions
-    bindings = state.targets.sum.bindings
-    assert bindings.items.version == versions.items
-    assert bindings.positive.version == versions.positive
-    assert bindings.inactive.version == versions.inactive
-    assert bindings.tick.pid == state.targets.tick.pid
-    assert is_reference(bindings.tick.ref)
-  end
-
-  test "collection children share a version seed but install independent live refs" do
-    entries = for id <- 1..10, do: {id, true}
-    patterns = [{Solve.Runtime, :dependency_versions, 2}, {Solve.Runtime, :dependency_message, 3}]
-
-    assert {app, [builds, 0]} =
-             counts(patterns, fn -> start_supervised!({Recollect, name: nil, params: entries}) end)
-
-    assert builds <= 2
-    state = :sys.get_state(app)
-    refs = for {id, _} <- entries, do: state.targets[{:rows, id}].bindings.catalog.ref
-    assert MapSet.size(MapSet.new(refs)) == 10
-
-    for {id, _} <- entries do
-      row = state.targets[{:rows, id}].pid
-
-      assert :sys.get_state(row).dependency_versions.catalog ==
-               state.targets.catalog.snapshot.version
-    end
-  end
-
-  test "a newer live handshake reaches each alias during startup and later updates stay direct" do
-    assert {app, [2]} =
-             counts([{Solve.Runtime, :dependency_message, 3}], fn ->
-               start_supervised!({StartupRace, name: nil})
-             end)
-
-    sink = Solve.controller_pid(app, :sink)
-    source = Solve.controller_pid(app, :source)
-    assert %{left: %{value: 1}, right: %{value: 1}} = :sys.get_state(sink).dependencies
-    bindings = :sys.get_state(app).targets.sink.bindings
-    refute bindings.left.ref == bindings.right.ref
-    Controller.dispatch(source, :set, 2)
-    :sys.get_state(source)
-    assert %{left: %{value: 2}, right: %{value: 2}} = :sys.get_state(sink).dependencies
-  end
-
-  test "retained literal singletons project only snapshot bindings due for delivery" do
-    app = start_supervised!({Graph, name: nil})
-    sink = Solve.controller_pid(app, :sum)
-    patterns = [{Graph, :keep, 2}, {Graph, :positive, 2}, {Solve.Runtime, :dependency_message, 3}]
-
-    set = fn target, value ->
-      pid = Solve.controller_pid(app, target)
-      Controller.dispatch(pid, :set, value)
-      :sys.get_state(pid)
-      :sys.get_state(app).sources.items.version
-    end
-
-    assert {initial, [0, 0, 0]} = counts(patterns, fn -> set.(:tick, 1) end)
-    assert :sys.get_state(sink).dependencies.tick == %{value: 1}
-
-    for {id, value, expected} <- [{3, 1, [3]}, {1, 2, [1, 3]}, {3, -1, [1]}, {3, -2, [1]}] do
-      assert {version, [10, 10, 2]} = counts(patterns, fn -> set.({:items, id}, value) end)
-      assert version > initial
-      state = :sys.get_state(sink)
-      assert state.dependency_versions.items == version
-      assert state.dependency_versions.positive == version
-      assert state.dependencies.items.items[id].value == value
-      assert state.dependencies.positive.ids == expected
-    end
-
-    assert {_, [0, 0, 0]} = counts(patterns, fn -> set.(:tick, 2) end)
-    assert Solve.controller_pid(app, :sum) == sink
-  end
-
   test "collection reduction can halt before fetching later IDs and supports suspended continuations" do
     # The deliberately incomplete tail detects eager fetching without timing assertions.
     collection = %Collection{ids: [:first, :unread], items: %{first: 1}}
@@ -493,220 +334,56 @@ defmodule Solve.OptimizationTest do
     assert Collection.delete(valid, :missing) === valid
   end
 
-  test "external fanout constructs one common snapshot, without merging encoded or aliased subscriptions" do
-    pid = start_supervised!({Item, params: true, solve_app: self(), generation: 1})
-
-    subscribers =
-      for _ <- 1..10,
-          do:
-            spawn(fn ->
-              receive do
-                :stop -> :ok
-              end
-            end)
-
-    on_exit(fn -> Enum.each(subscribers, &send(&1, :stop)) end)
-    Enum.each(subscribers, &Controller.subscribe(pid, &1))
-    Controller.subscribe_dependency(pid, self(), :left)
-    Controller.subscribe_dependency(pid, self(), :right)
-    Controller.subscribe_with(pid, self(), fn value -> {:encoded, value} end)
-    Controller.subscribe_with(pid, self(), fn _ -> nil end)
-
-    assert {_, [1]} =
-             counts([{Controller, :__snapshot__, 1}], fn ->
-               Controller.dispatch(pid, :set, 1)
-               :sys.get_state(pid)
-             end)
-
-    assert_receive %DependencyUpdate{key: :left, value: %{value: 1}, version: {1, 1}}
-    assert_receive %DependencyUpdate{key: :right, value: %{value: 1}, version: {1, 1}}
-    assert_receive {:encoded, %{value: 1}}
-  end
-
-  test "three failed bindings have one bounded retry chain even during repeated reconciliations" do
-    app = start_supervised!({RetryGraph, name: nil})
-    await(fn -> attempts(app) == [4, 4, 4] end)
-    state = :sys.get_state(app)
-    assert state.targets.sink.binding_retry.timer == nil
-
-    for revision <- 1..10 do
-      source = :sys.get_state(app).targets.a.snapshot
-      send(app, Solve.Update.message(%{source | version: {elem(source.version, 0), revision}}))
-      :sys.get_state(app)
-    end
-
-    assert attempts(app) == [4, 4, 4]
-  end
-
-  test "successful bindings survive other retries; canceled and obsolete retry messages do no work" do
-    app = start_supervised!({RetryGraph, name: nil})
-    state = :sys.get_state(app)
-    retry = state.targets.sink.binding_retry
-    generation = elem(state.targets.sink.snapshot.version, 0)
-    a = state.targets.a.pid
-    :sys.replace_state(a, &put_in(&1.state.accept?, true))
-    await(fn -> attempts(app) == [2, 4, 4] end)
-    send(app, {:retry_bindings, :sink, generation, retry.token, retry.attempt})
-    send(app, {:retry_bindings, :sink, generation, make_ref(), 1})
-    :sys.get_state(app)
-    assert attempts(app) == [2, 4, 4]
-    assert :sys.get_state(app).targets.sink.bindings.a.pid == a
-  end
-
-  test "pending reconciliations retain the retry token and do not add attachment attempts" do
-    app = start_supervised!({RetryGraph, name: nil})
-
-    :sys.replace_state(app, fn state ->
-      retry = state.targets.sink.binding_retry
-      Process.cancel_timer(retry.timer)
-      before = Enum.map([:a, :b, :c], &:sys.get_state(state.targets[&1].pid).state.attempts)
-
-      state =
-        Enum.reduce(1..20, state, fn _, acc ->
-          source = acc.targets.a.snapshot
-          {generation, revision} = source.version
-          message = Solve.Update.message(%{source | version: {generation, revision + 1}})
-          {:noreply, next} = Solve.Runtime.handle_info(message, acc)
-          next
-        end)
-
-      assert state.targets.sink.binding_retry === retry
-
-      assert Enum.map([:a, :b, :c], &:sys.get_state(state.targets[&1].pid).state.attempts) ==
-               before
-
-      state
-    end)
+  test "a retained child compares params by value but keeps exact numeric IDs" do
+    entries = [{1, 1}, {1.0, nil}]
+    app = start_supervised!({Recollect, name: nil, params: entries})
+    catalog = Solve.TestRuntime.worker(app, :catalog)
+    before = Solve.subscribe_snapshot(app, :rows)
+    Controller.dispatch(catalog, :set, {1, [{1, 1.0}, {1.0, false}]})
+    :sys.get_state(catalog)
+    Solve.TestRuntime.settle(app)
+    assert Solve.subscribe_snapshot(app, :rows) === before
+    assert before.exposed_state.ids === [1]
   end
 
   @tag :capture_log
-  test "source replacement renews exhausted attachment work and fences the old chain" do
-    app = start_supervised!({RetryGraph, name: nil})
-    await(fn -> attempts(app) == [4, 4, 4] end)
-    old = :sys.get_state(app)
-    Process.exit(old.targets.a.pid, :kill)
-    await(fn -> :sys.get_state(app).targets.a.pid != old.targets.a.pid end)
-    current = :sys.get_state(app)
-    refute current.targets.sink.binding_retry.token == old.targets.sink.binding_retry.token
-    assert current.targets.sink.pid == old.targets.sink.pid
-    retry = old.targets.sink.binding_retry
-
-    send(
-      app,
-      {:retry_bindings, :sink, elem(old.targets.sink.snapshot.version, 0), retry.token, 1}
-    )
-
-    await(fn -> attempts(app) == [4, 7, 7] end)
-  end
-
-  test "unchanged live rows skip materialization without skipping callbacks or bindings" do
-    entries = [{1, true}, {:off, false}, {1.0, true}]
-    app = start_supervised!({Recollect, name: nil, params: entries})
-    catalog = Solve.controller_pid(app, :catalog)
-    original = Solve.subscribe_snapshot(app, :rows, self())
-    assert original.exposed_state.ids === [1, 1.0]
-    row = original.routes[1]
-
-    collect = fn revision, entries ->
-      counts([{Solve.Runtime, :materialize_collection, 3}], fn ->
-        Controller.dispatch(catalog, :set, {revision, entries})
-        :sys.get_state(catalog)
-        :sys.get_state(app).sources.rows
-      end)
-    end
-
-    assert {^original, [0]} = collect.(1, entries)
-    callbacks = [{:off, nil}, {1, [callbacks: %{tag: :updated}]}, {1.0, true}]
-    assert {^original, [0]} = collect.(2, callbacks)
-    state = :sys.get_state(row)
-    assert state.callbacks == %{tag: :updated}
-    assert state.dependencies.catalog.value === {2, callbacks}
-
-    assert {reordered, [1]} = collect.(3, [{1.0, true}, {1, true}])
-    assert reordered.exposed_state.ids === [1.0, 1]
-    assert reordered.routes === original.routes
-    assert {replaced, [1]} = collect.(4, [{1.0, true}, {1, :new}])
-    assert replaced.exposed_state === reordered.exposed_state
-    refute replaced.routes[1] == row
-    assert replaced.routes[1.0] == original.routes[1.0]
-    assert {stopped, [1]} = collect.(5, [{1.0, false}, {1, :new}])
-    assert stopped.exposed_state.ids === [1]
-    assert stopped.routes == %{1 => replaced.routes[1]}
-  end
-
-  test "duplicate IDs fail validation before starting any collection child" do
+  test "invalid entries fail validation before starting any collection child" do
     Process.flag(:trap_exit, true)
-    entries = [{1, true}, {1.0, true}, {1, false}]
+    prefix = [{1, true}, {1.0, true}, {nil, false}]
 
-    assert {{:error, {:duplicate_collected_id, :rows, 1}}, [1]} =
-             counts([{Item, :init, 2}], fn -> Recollect.start_link(name: nil, params: entries) end)
+    for {entries, error} <- [
+          {prefix ++ [{1, false}], {:duplicate_collected_id, :rows, 1}},
+          {prefix ++ [{nil, true}], {:duplicate_collected_id, :rows, nil}},
+          {prefix ++ [{2, [callbacks: 1]}], {:invalid_callbacks, :rows, 1}},
+          {prefix ++ [:bad], {:invalid_collect_entry, :rows, :bad}},
+          {:bad, {:invalid_collect_result, :rows, :bad}}
+        ] do
+      # Only the catalog itself should start.
+      assert {{:error, ^error}, [1]} =
+               counts([{Item, :init, 2}], fn ->
+                 Recollect.start_link(name: nil, params: entries)
+               end)
+    end
   end
 
-  @tag :capture_log
-  test "a crashed row is removed before restart without rebuilding the survivors" do
-    entries = [{1, true}, {1.0, true}]
-    app = start_supervised!({Recollect, name: nil, params: entries})
-    original = Solve.subscribe_snapshot(app, :rows, self())
-
-    assert {_, [1]} =
-             counts([{Solve.Runtime, :materialize_collection, 3}], fn ->
-               Process.exit(original.routes[1], :kill)
-               assert_receive %Solve.Message{payload: %{controller_name: :rows} = stopped}, 1_000
-               assert stopped.exposed_state.ids === [1.0]
-               assert stopped.routes == %{1.0 => original.routes[1.0]}
-
-               assert_receive %Solve.Message{payload: %{controller_name: :rows} = restarted},
-                              1_000
-
-               assert restarted.exposed_state === original.exposed_state
-               assert restarted.routes[1.0] == original.routes[1.0]
-               refute restarted.routes[1] == original.routes[1]
-             end)
-  end
-
-  test "ordinary child revisions update one item without rematerializing the collection" do
-    app = start_supervised!({Graph, name: nil})
-    before = Solve.subscribe_snapshot(app, :items, self())
-    child = Solve.controller_pid(app, {:items, 1})
-
-    assert {_, [0]} =
-             counts([{Solve.Runtime, :materialize_collection, 3}], fn ->
-               Controller.dispatch(child, :set, 1.0)
-               :sys.get_state(child)
-               :sys.get_state(app)
-             end)
-
-    after_update = Solve.subscribe_snapshot(app, :items, self())
-    assert after_update.routes === before.routes
-    assert after_update.exposed_state.ids === before.exposed_state.ids
-    assert after_update.exposed_state.items[1].value === 1.0
-
-    assert Map.delete(after_update.exposed_state.items, 1) ===
-             Map.delete(before.exposed_state.items, 1)
-  end
-
-  defp accept_rows(app, builds) do
-    assert_receive %Solve.Message{payload: %{app: ^app, controller_name: :rows} = update} =
+  defp accept_rows(app) do
+    assert_receive %Solve.Message{payload: %{app: ^app, controller_name: :rows}} =
                      message,
                    1_000
 
-    assert {%{^app => %{collections: [:rows]}}, [^builds]} =
-             counts([{Lookup, :direct_events, 2}], fn -> Lookup.handle_message(message) end)
+    assert %{^app => %{collections: [:rows]}} = Lookup.handle_message(message)
 
     installed = Lookup.collection(app, :rows)
-    assert installed.ids === update.exposed_state.ids
+    snapshot = Solve.subscribe_snapshot(app, :rows)
+    assert installed.ids === snapshot.exposed_state.ids
 
-    for {id, item} <- update.exposed_state.items do
-      events = Map.new(update.events, &{&1, {update.routes[id], {:solve_event, &1}}})
+    for {id, item} <- snapshot.exposed_state.items do
+      {pid, ^id, ref} = snapshot.event_route[id]
+      events = Map.new(snapshot.events, &{&1, {pid, {:solve_event, {id, ref, &1}}}})
       assert installed.items[id] === Map.put(item, :events_, events)
     end
 
     installed
-  end
-
-  defp attempts(app) do
-    state = :sys.get_state(app)
-    Enum.map([:a, :b, :c], &:sys.get_state(state.targets[&1].pid).state.attempts)
   end
 
   defp counts(patterns, fun) do
@@ -728,18 +405,5 @@ defmodule Solve.OptimizationTest do
     after
       Enum.each(patterns, &:erlang.trace_pattern(&1, false, [:local, :call_count]))
     end
-  end
-
-  defp await(fun, left \\ 200)
-  defp await(fun, 0), do: assert(fun.())
-
-  defp await(fun, left) do
-    if fun.(),
-      do: :ok,
-      else:
-        (
-          Process.sleep(5)
-          await(fun, left - 1)
-        )
   end
 end
