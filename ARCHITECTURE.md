@@ -1,309 +1,97 @@
 # Solve architecture
 
-Solve runs a static controller graph using a coordinating app GenServer, an app-owned
-`DynamicSupervisor`, and one GenServer per running controller. `Solve` contains the public API
-and generated app callbacks; `lib/solve/runtime.ex` owns reconciliation and lifecycle implementation.
+The runtime starts one permanent manager per controller declaration, including inactive
+controllers. The app GenServer wires the graph and routes calls and events by name. It does
+not process dependency changes. A collection shares one manager across all its items.
 
-## Sources, targets, and state ownership
-
-- A **source** is a declared atom, such as `:counter` or `:column`.
-- A singleton source runs at its own atom target.
-- A collection source is virtual. Its concrete children run at targets such as `{:column, 3}`.
-- The graph is source-level and static; collection IDs and controller instances are dynamic.
-
-The runtime keeps one record per running target: PID, monitor, params, callbacks, latest
-versioned exposed snapshot, and singleton dependency subscription refs. Removed collection
-targets are deleted rather than retained as stopped records.
-
-Source-level state holds materialized collection snapshots and singleton stopped snapshots.
-A live singleton's authoritative value comes from its target record. Graph metadata and declared
-events are compiled/cached at startup. External subscription registrations and recent restart
-history are separate from target existence.
-
-Controllers own user state, dependency values/versions, callbacks, and subscriber monitors. User
-state can be any term. A running controller's `expose/3` must return a plain map. `nil` means an
-item target is off; a collection source always exposes `%Solve.Collection{ids, items}`.
-
-## Graph compilation
-
-`controllers/0` returns `controller!/1` specifications. Dependencies can be plain, aliased,
-or collection bindings:
-
-```elixir
-:user
-current_user: :user
-columns: collection(:column)
-visible_columns: collection(:column, fn _id, item -> item.visible? end)
+```text
+publishing worker ──► consuming manager ──► consuming worker
+                  └─► public subscribers (optionally via a sender)
 ```
 
-Validation produces canonical bindings and derives source edges from them. Pre-populated
-bindings cannot hide self-dependencies, unknown sources, or cycles; conflicting supplied source
-lists are rejected. Revalidating a normalized spec preserves its graph.
+The manager owns incoming dependencies, lifecycle decisions, event routing and subscriber
+monitors. Each worker is an independent GenServer with private state, its own mailbox and its
+own exposure. A singleton manager neither caches nor relays its worker's exposure.
 
-Compilation verifies unique atom names and binding keys, module atoms, params/collect/callback
-shapes, binding/source variants, known references, and acyclicity. A queue-based topological
-sort produces startup order. The same reverse edges are ordered by startup rank for
-reconciliation. If sorting stalls, every unresolved node depends on another unresolved node.
-Following those edges to the first repeated node yields a closed cycle without revisiting
-already sorted chains.
+## Dependency delivery
 
-## Versions and message ordering
+`Solve.DependencyGraph` validates bindings and computes startup order. `Receiver` waits for
+every declared dependency to resolve: a successful first exposure, an off singleton (`nil`)
+or a published collection (possibly empty). Initializing a worker does not resolve its output.
+Later changes on already resolved inputs wait in the manager's mailbox, not in a second queue.
 
-Runtime item updates carry optional public `%Solve.Update{}` metadata:
+Every publication goes to each consuming manager, even for dependencies used only by the
+worker. After startup, the manager processes each publication with the other inputs' current
+values. Independent graph paths can advance at different rates. There is no global snapshot.
 
-- `app`: the concrete app-instance PID
-- `controller_name` and `exposed_state`: the existing public payload
-- `version`: `{generation, revision}`
-- `pid`, `events`, `kind`, and `routes`: routing/lookup metadata
+`Turn` updates all aliases of the source before evaluating params once. Dependency keys are
+ordinary map keys, including `nil`, `false` and `:__struct__`. Falsy params stop a singleton;
+truthy params start it or replace it unless the current params compare equal with `==`.
+The manager keeps the latest exact params for restart. It tracks versions **sent** to workers,
+not how far their mailboxes have drained.
 
-An app-wide monotonically increasing counter allocates item generations on start, replacement,
-and stop. Generations are not reused when a collection ID is removed and recreated. Each
-controller increments its revision on an exact (`!==`) exposed-value change. A subscription
-handshake returns value, routing metadata, and version together.
+A worker starts with current dependencies and runs `init/2`, optional `deps_changed/3`, then
+`expose/3`. It applies subsequent bindings in declaration order. Newer versions advance the
+worker's version checks even if the value is unchanged. Only exact value changes run the hook;
+its state survives an unchanged exposure. An inactive worker has no history to replay.
 
-The app accepts item updates only from the current target PID/generation with a newer revision.
-Singleton dependents and lookup refs reject obsolete generations, duplicate revisions, and
-older subscription snapshots. Nil/stopped notifications have a newer generation, so delayed
-messages cannot resurrect a retired instance.
+## Retirement and shutdown
 
-Collection sources have their own monotonically increasing revisions within generation zero.
-Membership, exact value changes, order changes, and child routing changes advance that revision.
-Even a same-value child replacement refreshes collection lookup event refs.
+The closing input does not go to the outgoing worker. A retirement marker follows earlier
+accepted work. Only the matching `{:shutdown, ref}` exit proves the worker reached it.
+Singleton inputs and logical events wait together during startup, retirement and sender drain;
+`Receiver` can still handle calls, exits and timers. Other declarations continue independently.
 
-The public `Message.update/3` and `Update.new/3` constructors still create versionless envelopes.
-Standalone/raw usage remains supported, but versionless messages cannot update lookup refs or
-app-managed controller dependencies. Lookup requires explicit acquisition and complete versioned
-runtime envelopes. Runtime-to-app updates must identify the current managed instance.
+`:start_timeout` and `:stop_timeout` default to 5,000 ms each per worker. The latter covers the
+whole retiring queue. Crashes and forced termination can lose unfinished work. Neither timeout
+limits a manager's `params`, `collect` or filter callbacks.
 
-Versions establish ordering per target/binding, not a transaction across the whole graph.
-The graph remains eventually consistent; independent upstream events can expose intermediate
-but valid snapshots.
+Manager failure stops the app. A manager callback failure first cleans up its workers and sender
+and propagates the original error. For whole-app shutdown, workers register with `Lifetime`
+before entering user code. The guard stops managers first to prevent restarts and false loss
+notifications, then kills surviving workers, including those trapping exits. If the guard dies,
+the directory inherits its ETS registry. App shutdown does not wait for callbacks to drain.
 
-Lifecycle reconciliation follows changed branches eagerly. Even one root edit can replace
-a join twice: if both branches move from 0 to 1 and the join uses their sum as params, its
-subscribers see 1 and then 2. Stacked diamonds can multiply these replacements. When the
-aggregate is data rather than controller identity, keep params stable and derive the value in
-`expose/3` or `deps_changed/3`. This avoids replacing the controller, not intermediate values.
+## Subscriptions and events
 
-## Lifecycle and failure handling
+For a live singleton, the manager records interest and forwards the original reply address.
+The worker installs the subscriber and replies in one mailbox turn. Earlier changes appear in
+the reply; later ones arrive as updates. A blocked or failed worker can cause a caller timeout.
+Interest survives until unsubscribe or subscriber death. Unsubscribe queues removal without
+waiting for the worker. Raw and Lookup reads by one PID share a registration per target.
 
-On startup the app reconciles sources in topological order. Params determine existence:
+At four distinct public subscribers by default, a singleton delegates delivery to `Sender` for
+the rest of that worker's life. Audience changes and updates come from the worker in order.
+Before announcing loss or replacement, the manager waits for the sender to see both the worker's
+`DOWN` and the manager's close. A sender crash ends that lifetime; its mailbox is not replayed.
 
-- nil/false -> stopped
-- truthy -> running
-- changed truthy params -> replacement
-- equal params -> retain the PID and reconcile dependencies
+`Solve.dispatch/4` goes through the app to the manager. Cached Lookup actions go straight to
+the manager. Both follow the current singleton or continuous item membership within the app.
+Removing an ID invalidates its actions immediately. `Solve.Controller.dispatch/3` addresses an
+explicit worker instance only. Dispatch is asynchronous; wait for publication to observe results.
 
-Callback-only changes update the existing process; they do not restart it. Replacement starts
-and registers the new instance before shutting down the old one. Both remain supervisor-owned
-until the old instance exits.
+## Collections
 
-Collection `collect/1` returns ordered `{id, params}` or `{id, [params: ..., callbacks: ...]}`
-entries. IDs must be unique under exact key identity. Falsy child params leave that child off.
-The materialized collection contains only running children, in collect order. Per-child callbacks
-are merged with the source's callbacks.
+`Turn` validates the entire `collect` result, including inactive IDs, before `Items` changes
+any workers. IDs match exactly (`1` and `1.0` differ). Retained workers receive callback changes
+with their ordered inputs. An initializer retry catches up from its original seed with complete
+changed values, not patches against newer data.
 
-Every controller is a **temporary** child of the app-owned `DynamicSupervisor`. Only the app
-chooses restarts and charges its retry budget; there is no competing supervisor restart loop.
-Target monitors drive failure handling. Planned removals retire/demonitor the old record so a
-late DOWN cannot charge a second failure.
+A successor can receive events while its predecessor drains. Routing is not publication:
+`Stream` stages membership edits until openings and retirements permit publication. Cold item
+and list reads use the current ETS value only if the routed PID is also the committed publisher.
 
-On a crash, the app publishes the stopped value, reconciles dependents, then retries the source.
-More than three failures for a target within five seconds stops the app. Startup failures use
-the same budget. Each start or replacement also has a separate limit of one initial attempt
-plus three retries, so slow failures cannot keep the coordinator retrying indefinitely. Hitting
-either limit stops the app with `:controller_restart_limit_exceeded`. Recent history survives
-removal/recreation within the window; a timer prunes expired history even while idle.
+Live workers send row values directly to consuming managers. Ordered markers from the collection
+manager identify the worker and revision. Consumers pair markers and values in either arrival
+order. A missing value stalls only that source. Queues and staged edits have no fixed memory bound.
 
-Controller initialization defaults to a 5,000 ms timeout. Apps may set a positive
-`controller_start_timeout` option. Controller shutdown is bounded at 1,000 ms before supervisor
-forced termination. Normal app stop awaits supervisor shutdown; abnormal/forced owner death and
-failed initialization also release owned children. The startup timeout bounds a supervisor
-waiting for a child's initialization acknowledgement.
+A filter can change its answer for untouched rows. Reevaluate it in source order, even on
+unrelated inputs. If the projection changes without a new collection version, the next edit
+must replace the worker's old projection instead of patching it.
 
-## Dependency propagation
-
-### Stateful dependency computation
-
-Controllers may implement `deps_changed(state, dependencies, init_params)` to
-return new user state before exposure. The generated default is identity; the
-lifecycle name `:deps_changed` is reserved from declared events.
-
-For controllers implementing the hook, startup calls `init/2`, then `deps_changed/3`
-once with the full initial dependency map (including an empty map), stores its result,
-and calls `expose/3`. The initial
-exposed revision remains zero. Later dependency messages pass the existing app/
-version admission checks, install the binding and version, then run the hook only
-if the binding value changed under exact comparison (`!==`). Comparing
-`Map.fetch/2` results distinguishes an absent binding from a present `nil`.
-
-Compile-time definition metadata identifies hook overrides, including macros and
-`super`; the capability is resolved once at controller initialization. Controllers
-without an override skip the identity call, hook context setup and old/new binding
-comparison entirely. Their existing exposure schedule and version checks remain
-unchanged. The overridable identity function remains available to explicit callers.
-
-The hook sees the complete current dependency map, with aliases and collection
-order preserved. Its result is stored before exposure and survives even if the
-exposed map is unchanged. Ordinary events and external messages do not invoke it.
-Equal-value/new-version updates still advance the version fence and retain the
-existing exposure schedule, but skip the hook. Startup handshakes with the
-already-installed version cannot repeat the initial computation. Routing-only
-collection changes likewise do not invalidate equal dependency data.
-
-The hook runs synchronously in the controller under `with_solve_app/2`; that
-context is restored before exposure, including on failure. Existing `init/2`
-and `expose/3` context behaviour is unchanged. Exceptions use normal startup/
-controller restart handling, not stale-state fallback. A replacement or restarted
-controller seeds fresh state from its available dependencies. Do not make
-synchronous coordinator calls from the hook during startup.
-
-This hook provides stateful local computation, not a durable event log or a
-transaction across the graph. It may see `nil` for stopped dependencies and
-intermediate snapshots across independent upstream updates. It introduces no
-new messages, subscription routes, transport metadata or implicit source dispatch.
-
-### Single bindings: direct versioned updates
-
-A controller starts with dependency values and versions already installed. The app seeds
-snapshot bindings from those versions instead of sending the values a second time. Children
-of one collection share the same initial versions but have independent subscription refs.
-
-A dependent still subscribes directly to its running singleton source. The initial handshake
-returns a complete value and version. The app forwards it only if its version differs from
-the installed seed. Later `%Solve.DependencyUpdate{op: :replace}` messages come directly
-from the source.
-The dependent atomically replaces that binding and recomputes exposure only for newer versions.
-On source replacement, the app reattaches the dependent; on stop it sends a versioned nil value.
-Failed attachments share one retry chain per dependent target, fenced by target
-generation and a chain token. Only missing attachments are retried; healthy bindings
-remain attached. There are at most three retry rounds after the initial attempt.
-The coordinator allocates a subscription ref per dependent, binding key and source
-instance. Retries reuse it because a timed-out call may still be queued. A replay
-returns a fresh snapshot without adding a second stream. Independent low-level
-subscriptions with a bare subscriber PID still receive separate refs.
-Ordinary reconciliation neither adds parallel timers nor resets an exhausted budget.
-A changed failed source PID starts a fresh chain; success or target retirement cancels
-it. Exhaustion alone does not restart a live controller.
-
-Each reconciliation shares one second of waiting across optional dependency
-attachments, internal detachments and external observer reattachments. For each
-active target, the coordinator sends all missing singleton requests before
-waiting for their replies. Even with no wait budget left, it sends each request
-and collects any replies already available. Mandatory startup snapshots,
-supervisor work, user callbacks and explicit raw unsubscribe are outside this
-budget. It is not a wall-clock deadline for graph reconciliation.
-
-A timeout discards the reply, not the queued request. The coordinator then
-asks the source to confirm the installed ref. Sender ordering puts this check
-after the request. The source returns its current snapshot if the stream exists.
-Even after retry exhaustion, the coordinator accepts a confirmation only for
-the pending dependent PID, binding key, source PID and ref. The first success
-resolves that key; duplicate and obsolete confirmations have no effect.
-
-Expired retry timers join a FIFO. The coordinator handles one retry target per
-mailbox turn, checking generation and token at execution time. This lets
-unrelated requests run between retries without transferring subscription
-ownership to another process. A backlog can delay a retry beyond its timer delay.
-
-### Collection bindings: app-owned atomic snapshots
-
-The app already observes each collection child for lifecycle decisions. An ordinary
-accepted child value revision replaces one item in the collection snapshot, retaining
-its order and routes. After validating all collected entries, the app still reconciles
-callbacks and bindings for every running child. If no child started or stopped and the
-running IDs remain in the same order, it reuses the accepted snapshot. Otherwise it
-builds IDs, items and routes together. A crash removes the old item and route before
-restart. Filtered and unfiltered dependency values are derived exclusively from the
-accepted source snapshot and sent as versioned `:replace` dependency messages.
-
-Reconciliation avoids dependency projection for literal inactive params, and normalizes
-the built-in default params function once at runtime setup. A running singleton with
-literal params projects only the snapshot bindings whose versions need delivery.
-Dynamic params and collection callbacks still get full dependency values, reused
-across params, startup and snapshot binding delivery.
-Filters must return deterministic results for a given snapshot; invocation counts
-are not a callback contract. Arbitrary dynamic params/collect callbacks are not cached
-across updates. Live singleton subscription handshakes still supply their current
-snapshot, even when it is newer than the coordinator's accepted value.
-
-The dependent installs the whole collection before running `expose/3`. It never sees membership,
-items, and order from different revisions. There are no runtime direct child-to-dependent
-collection subscriptions or separate runtime reorder patches.
-
-This intentionally favors one writer and valid intermediate state over the previous multi-writer
-patch mechanism. Full snapshot copying costs grow with collection size and fan-out. Any future
-incremental optimization must retain one authoritative writer and apply its batch atomically.
-
-Run `mix run bench/runtime.exs` for edits, filtered and unrelated updates, reorders and churn.
-Each scenario has a fresh Lookup owner. Publication and convergence both measure from dispatch
-until the owner receives the collection push or all expected dependent revisions, respectively.
-They overlap; do not add them. Lookup installation is timed separately after those arrivals.
-`mix run bench/lookup.exs` also measures queue growth with a deliberately paused consumer.
-These are local diagnostics, not latency guarantees.
-
-Low-level standalone controller tests/clients may still use the existing collection patch
-constructors. Public `Collection.reorder/2` validates a unique permutation in one pass by
-removing each ID from a temporary copy of the remaining keys. Numeric keys such as `1` and
-`1.0` are distinct. Prefer `Collection.new/1` for bulk construction: it rejects duplicates and
-avoids copying the existing ID list on every append as repeated `put/3` calls would.
-
-Enumerable reduction fetches items in ID order only as consumed, including correct halt/suspend
-continuations; count uses the items-map size. Limited inspection fetches only the requested
-prefix of values. It may check later IDs to preserve Elixir's keyword-list formatting. Explicit
-`to_list/1` and unlimited inspection still materialize the whole collection.
-
-## External APIs
-
-### Subscription
-
-`Solve.subscribe(app, target_or_source, subscriber \\ self())` registers a PID and returns the
-raw exposed map, collection, or nil. Collection source updates come from the app; running item
-updates are still delivered directly by their controller using `%Solve.Message{type: :update}`.
-
-A controller subscription handshake is bounded to 1,000 ms. If the process is known dead, the
-call returns nil and its monitor drives the normal restart policy. A timeout alone is not a
-crash: a live target returns its last accepted cached value, retains the registration, and gets
-up to three deferred attachment retries. Retries are tied to the target generation, subscriber,
-and a unique attachment-chain token, so canceled retries cannot affect a later subscription.
-No duplicate instance is started merely because an observer could not attach promptly.
-
-A running controller cannot subscribe to itself. `Solve.subscribe`, snapshot acquisition
-and direct controller subscriptions return `{:error, :reentrant_subscribe}` if the target
-controller is the caller or the requested subscriber. This is rejected before registration,
-not treated as a timeout. `Solve.Lookup.solve` returns the same error without installing a
-ref, retry or recovery interest. Controller callbacks should use their state argument instead.
-
-The app indexes targets by subscriber PID and each controller indexes subscription refs by PID.
-A PID shares one monitor across its registrations in each process. The reverse index stores a
-single key directly, using a set only for multiple keys. Last removal releases the monitor;
-a matching DOWN removes only that PID's registrations and pending attachments. Registrations
-for absent collection IDs remain intentionally, so subscribers receive a future start notification.
-Raw subscribers implementing their own cache should compare versions across lifecycle messages;
-`Solve.Lookup` handles this automatically.
-
-`Solve.unsubscribe/2,3` removes raw target interest and awaits live-controller external detachment
-for up to one second. It preserves dependencies and the mandatory app observer. Direct reentrancy
-is rejected before mutation. Other nested errors remove logical interest but leave physical
-completion unconfirmed; outer app-call timeout exits leave even logical completion unknown.
-This raw API does not clear lookup caches or drain queued messages.
-
-### Dispatch and introspection
-
-- Explicit app dispatch is **`Solve.dispatch(app, target, event, payload)`**. Supply `%{}` when
-  no payload is needed. There is no explicit-app default producing an ambiguous `/3` overload.
-- Implicit `Solve.dispatch(target, event)` and `/3` use controller process context during event
-  or Solve-style `handle_info` callbacks. Callback functions can use the imported bare helpers.
-- Unknown/stopped targets and virtual collection sources silently ignore dispatch.
-- `controller_pid/2`, `controller_events/2`, and `controller_variant/2` expose routing metadata.
-- Controllers group definitions by name at compile time. Dispatch looks up the declared handler
-  arity once and builds only that argument list. Undeclared events are logged and discarded.
-- Direct event messages accept `{:solve_event, event}`, `{:solve_event, event, payload}`,
-  and `{:solve_event, event, argument, payload}`. Their handler payloads are `%{}`, `payload`,
-  and `{argument, payload}` respectively. All three forms are reserved from controller
-  `handle_info`; callback arities and the remaining inputs are unchanged.
-- `Solve.Lookup.dispatch/1` sends direct event tuples, including appended runtime payloads.
-  `dispatch(binding, payload)` attaches runtime data to a binding from `event/2` or `event/3`.
+A raw subscription receives a complete `Solve.Collection`, then membership and item edits.
+Apply each payload with `Solve.Collection.apply_update/2` or let `Solve.Lookup.collection/2`
+maintain the view. Upgrade readers before publishers; see [migration notes](CHANGELOG.md).
 
 ## Solve.Lookup
 
@@ -323,8 +111,8 @@ is rebound while the old process lives. A new target (or unsubscribe followed by
 resolves the current registration. Interests inherited from a rebound name remain addressable
 by the old PID while it lives and across disconnection. Confirmed death drops inherited interests
 but preserves targets explicitly read by PID, even if the read was a cache hit. Explicit
-named dispatch resolves the current name without changing lookup aliases; copied direct event
-tuples and PID dispatch remain instance-bound. A send is not an admission or delivery receipt.
+named dispatch resolves the current name without changing lookup aliases. A copied Lookup action
+stays with the app that supplied it. A send is not an admission or delivery receipt.
 
 Cold resolution and snapshot acquisition share `config :solve, lookup_timeout: 5_000`.
 A previously acquired local name is resolved once per read. If that read misses the target
@@ -334,17 +122,20 @@ remote resolution uses a finite RPC timeout. Custom registry code and VM/distrib
 are not hard real-time bounded by that budget. A failed snapshot may already have registered
 raw interest on the server; no local ref is not proof of physical detachment.
 
-Snapshots contain value, kind, target/event PIDs and version coherently. Augmentation happens
-on installation/update, not on every read. Collection updates still carry a full snapshot.
-Lookup validates every row before replacing the cached value, reusing a row's `events_` map
-only for the same exact ID, event list and destination PID. Reordering alone does not change
-routes. A replacement with equal data but a different PID gets new event bindings.
+Lookup builds event bindings on installation or update, not on every read. The publisher PID
+and version identify a publication, not its event destination. Lookup tracks membership and row
+versions separately. Delayed edits from retired publishers cannot overwrite a successor.
+Legacy full snapshots without logical routes retain their worker-bound actions.
 
 Runtime updates require an existing acquired ref, canonical app PID, matching kind and a newer
 nonnegative generation/revision. Unsolicited, versionless and retired updates cannot create
 ownership.
 
 ### Availability and automatic recovery
+
+Recovery synchronizes the latest published state. If the app settled before reconnection,
+the first recovered render includes the current values, order and membership. Publications
+that overlap recovery converge through subsequent updates, not a graph-wide atomic snapshot.
 
 A matching owned app DOWN retires active values/routes/aliases and retains **desired interests**
 (original addresses and exact targets). A lazy owner-scoped watcher observes node-up and probes
