@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [0.5.0] - 2026-12-28
 
 ### Breaking changes
 - Removed `Solve.controller_pid(app, target)` and `Solve.Controller.subscribe/1,2`. Use `Solve.dispatch/4` and `Solve.subscribe/2` with a controller name or `{collection, id}`.
