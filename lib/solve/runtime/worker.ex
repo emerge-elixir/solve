@@ -162,7 +162,7 @@ defmodule Solve.Runtime.Worker do
   end
 
   defp expand({:patch, change, ids, puts}, s) do
-    value = Solve.Collection.patch(s.dependencies[change.key], ids, puts)
+    value = Solve.Collection.patch(Map.fetch!(s.dependencies, change.key), ids, puts)
     %{change | value: value}
   end
 

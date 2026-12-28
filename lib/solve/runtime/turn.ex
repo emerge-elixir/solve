@@ -302,7 +302,7 @@ defmodule Solve.Runtime.Turn do
     for %{key: key, filter: filter} <- s.spec.dependency_bindings,
         is_function(filter, 2),
         versions[key] == s.versions[key],
-        is_map_key(s.stale_filters, key) or deps[key] !== s.deps[key],
+        is_map_key(s.stale_filters, key) or Map.get(deps, key) !== Map.get(s.deps, key),
         into: %{},
         do: {key, true}
   end

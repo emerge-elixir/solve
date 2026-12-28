@@ -112,4 +112,67 @@ defmodule Solve.CollectionDeliveryTest do
     assert for(%{rows: rows} <- history, do: {rows.items.a.value, rows.items.b.value}) ==
              [{9, 8}, {0, 0}]
   end
+
+  defmodule RowJoin do
+    use Solve
+    @impl true
+    def controllers do
+      [
+        controller!(
+          name: :rows,
+          module: Row,
+          variant: :collection,
+          collect: fn _ -> [one: 0] end
+        ),
+        controller!(
+          name: :gate,
+          module: Row,
+          dependencies: [view: collection(:rows)],
+          params: fn ctx ->
+            value = ctx.dependencies.view.items.one.value
+            if value > 0, do: value
+          end
+        ),
+        controller!(
+          name: :joins,
+          module: History,
+          variant: :collection,
+          dependencies: [
+            {nil, :gate},
+            {false, :gate},
+            __struct__: :gate,
+            view: collection(:rows, fn _, _ -> true end)
+          ],
+          collect: fn _ -> [one: true] end
+        )
+      ]
+    end
+  end
+
+  test "filtered row edits and publisher replacement treat :__struct__ as a plain alias" do
+    app = start_supervised!({RowJoin, name: nil})
+    join = TestRuntime.worker(app, {:joins, :one})
+
+    for {target, value, row, gate} <- [
+          # The gate stays off for the first edit. Later changes also re-evaluate
+          # the filter on the gate's publication, not just on the row's edit.
+          {{:rows, :one}, -1, -1, nil},
+          {{:rows, :one}, 1, 1, %{value: 1}},
+          {{:rows, :one}, 2, 2, %{value: 2}},
+          {:gate, 7, 2, %{value: 7}},
+          {{:rows, :one}, 0, 0, nil}
+        ] do
+      Solve.dispatch(app, target, :set, value)
+      TestRuntime.settle(app)
+      assert TestRuntime.worker(app, {:joins, :one}) == join
+      assert %{history: [deps | _]} = Solve.subscribe(app, {:joins, :one})
+
+      assert deps === %{
+               nil => gate,
+               false => gate,
+               __struct__: gate,
+               view: Solve.Collection.new(one: %{value: row})
+             }
+    end
+  end
 end
