@@ -530,6 +530,28 @@ defmodule Solve.LookupTest do
     assert pid == Solve.controller_pid(app, {:column, 1})
   end
 
+  test "legacy item and full collection updates without event_route use the published PID" do
+    app = start_app(CollectionLookupSolve, %{columns: [%{id: 1, title: "Todo"}]})
+    pid = Solve.subscribe_snapshot(app, {:column, 1}).pid
+    Solve.Lookup.collection(app, :column)
+    Solve.Lookup.solve(app, {:column, 1})
+
+    for target <- [:column, {:column, 1}] do
+      snapshot = Solve.subscribe_snapshot(app, target)
+      {generation, revision} = snapshot.version
+      legacy = Map.drop(snapshot, [:event_route, :item_versions])
+
+      for n <- 1..2 do
+        update = %{legacy | version: {generation, revision + n}}
+        assert %{^app => _} = Solve.Lookup.handle_message(Solve.Update.message(update))
+      end
+    end
+
+    row = Solve.Lookup.solve(app, {:column, 1})
+    assert row == Solve.Lookup.collection(app, :column).items[1]
+    assert {^pid, {:solve_event, :rename}} = Solve.Lookup.event(row, :rename)
+  end
+
   test "events/1 returns nil for Solve.Collection" do
     app = start_app(CollectionLookupSolve, %{columns: [%{id: 1, title: "Todo"}]})
 

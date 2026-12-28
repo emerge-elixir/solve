@@ -25,7 +25,7 @@ defmodule Solve.Lookup do
     @moduledoc false
 
     @enforce_keys [:app, :controller_name, :kind]
-    defstruct [:app, :controller_name, :kind, :value, :version, :events]
+    defstruct [:app, :controller_name, :kind, :value, :version, :item_versions]
   end
 
   defmodule Updated do
@@ -160,6 +160,10 @@ defmodule Solve.Lookup do
   Reads a controller's exposed value. A controller looking up its own target
   receives `{:error, :reentrant_subscribe}` without acquiring an interest.
 
+  The first read of a live singleton waits for the worker to register the
+  subscription and return its current value. If the worker exits before
+  replying, acquisition can time out. Subsequent cached reads are local.
+
   During controller initialization, use the supplied dependencies instead.
   The app is waiting for initialization to finish and cannot answer a lookup.
   """
@@ -288,13 +292,15 @@ defmodule Solve.Lookup do
   defp app_gone?(app, _reason), do: locally_dead?(app)
   defp locally_dead?(pid), do: node(pid) == node() and not Process.alive?(pid)
 
+  @type event_address :: atom() | {Solve.Collection.id(), reference(), atom()}
   @type event_binding ::
-          {pid(), {:solve_event, atom()}} | {pid(), {:solve_event, atom(), term()}}
+          {pid(), {:solve_event, event_address()}}
+          | {pid(), {:solve_event, event_address(), term()}}
 
   @type dispatch_event ::
-          event_binding() | {pid(), {:solve_event, atom(), term(), term()}}
+          event_binding() | {pid(), {:solve_event, event_address(), term(), term()}}
 
-  @doc "Sends a direct event tuple, including one with an appended runtime payload."
+  @doc "Sends an event binding, including one with an appended runtime payload."
   @spec dispatch(dispatch_event()) :: :ok
   def dispatch({pid, {:solve_event, _} = message}) when is_pid(pid) do
     send(pid, message)
@@ -312,7 +318,7 @@ defmodule Solve.Lookup do
   end
 
   @doc """
-  Dispatches a named event to a target, or attaches a runtime payload to a direct
+  Dispatches a named event to a target, or attaches a runtime payload to an event
   binding returned by `event/2` or `event/3`.
 
   For `dispatch(binding, payload)`, the handler receives `payload` if the binding
@@ -335,7 +341,13 @@ defmodule Solve.Lookup do
     Solve.dispatch(resolve_app!(app), target, event, payload)
   end
 
-  @doc "Reads an instance-bound direct event tuple from a lookup item."
+  @doc """
+  Reads a logical event binding. Use `dispatch/1` or `dispatch/2` to send it.
+
+  A binding follows worker replacements within the same app. For collection
+  items, removing the ID invalidates the binding even if that ID is later
+  reintroduced. Use `Solve.Controller.dispatch/3` to target a specific PID.
+  """
   @spec event(map() | nil, atom()) :: event_binding() | nil
   def event(controller, event_name) when is_atom(event_name) do
     case events(controller) do
@@ -345,7 +357,7 @@ defmodule Solve.Lookup do
   end
 
   @doc """
-  Builds an instance-bound direct event tuple with a fixed argument.
+  Builds an event binding with a fixed argument.
 
   The handler receives the argument unchanged when no runtime payload is added.
   If a sender appends a runtime payload to the message, or `dispatch/2` supplies one,
@@ -355,8 +367,14 @@ defmodule Solve.Lookup do
   @spec event(map() | nil, atom(), term()) :: event_binding() | nil
   def event(controller, event_name, payload) when is_atom(event_name) do
     case event(controller, event_name) do
-      {pid, {:solve_event, ^event_name}} -> {pid, {:solve_event, event_name, payload}}
-      _ -> nil
+      {pid, {:solve_event, ^event_name}} ->
+        {pid, {:solve_event, event_name, payload}}
+
+      {pid, {:solve_event, {_, _, ^event_name} = address}} ->
+        {pid, {:solve_event, address, payload}}
+
+      _ ->
+        nil
     end
   end
 
@@ -462,23 +480,46 @@ defmodule Solve.Lookup do
 
   def handle_message(%Solve.Message{type: :update, payload: %Update{}}), do: %{}
 
-  defp accept_update(update, current) do
-    if current.kind == update.kind and Update.newer?(update.version, current.version) do
-      ref = install_snapshot(current, update)
-      Process.put(@cache_key, put_in(cache(), [:apps, ref.app, :refs, ref.controller_name], ref))
+  # A list's membership and each installed worker have independent versions.
+  # A late result from a removed/replaced PID cannot update its successor.
+  defp accept_update(
+         %Update{
+           kind: :collection,
+           exposed_state: {:item, id, value},
+           pid: pid,
+           version: {gen, rev}
+         } = update,
+         %Ref{kind: :collection, item_versions: versions} = current
+       ) do
+    case versions do
+      %{^id => {^pid, {^gen, previous}}} when rev > previous ->
+        # The installed PID and generation already identify this exact row.
+        events = current.value.items |> Map.fetch!(id) |> Map.fetch!(@events_key)
+        row = Map.put(validate_item!(value), @events_key, events)
+        next = put_in(current.value.items[id], row)
+        accepted(put_in(next.item_versions[id], {pid, update.version}))
 
-      updated =
-        case ref.kind do
-          :collection -> %Updated{refs: [], collections: [ref.controller_name]}
-          :item -> %Updated{refs: [ref.controller_name], collections: []}
-        end
-
-      if Recovery.visible?(update.app, ref.controller_name),
-        do: %{update.app => updated},
-        else: %{}
-    else
-      %{}
+      _ ->
+        %{}
     end
+  end
+
+  defp accept_update(update, current) do
+    if current.kind == update.kind and Update.newer?(update.version, current.version),
+      do: accepted(install_snapshot(current, update)),
+      else: %{}
+  end
+
+  defp accepted(ref) do
+    Process.put(@cache_key, put_in(cache(), [:apps, ref.app, :refs, ref.controller_name], ref))
+
+    updated =
+      case ref.kind do
+        :collection -> %Updated{refs: [], collections: [ref.controller_name]}
+        :item -> %Updated{refs: [ref.controller_name], collections: []}
+      end
+
+    if Recovery.visible?(ref.app, ref.controller_name), do: %{ref.app => updated}, else: %{}
   end
 
   @doc "Drops cached refs and monitors for retired local app instances. No live subscriptions are removed."
@@ -709,51 +750,59 @@ defmodule Solve.Lookup do
     ref
   end
 
-  defp install_snapshot(ref, update) do
-    events = if update.kind == :collection, do: update.events
-    %{ref | value: augment_value(update, ref), version: update.version, events: events}
+  defp install_snapshot(
+         ref,
+         %Update{kind: :collection, exposed_state: {:membership, ids, puts}} = u
+       ) do
+    ids = Solve.Collection.subscribed_ids(ref.value, ids, puts)
+    added = Map.new(puts, fn {id, row} -> {id, augment_value(row)} end)
+
+    versions =
+      Map.new(ids, fn id ->
+        case Map.fetch(puts, id) do
+          {:ok, row} -> {id, {row.pid, row.version}}
+          :error -> {id, Map.fetch!(ref.item_versions, id)}
+        end
+      end)
+
+    %{
+      ref
+      | value: Solve.Collection.patch(ref.value, ids, added),
+        version: u.version,
+        item_versions: versions
+    }
   end
 
-  defp augment_value(
-         %Update{kind: :collection, exposed_state: %Solve.Collection{} = collection} = update,
-         previous
-       ) do
-    routes = update.routes || %{}
-    events = update.events || []
+  defp install_snapshot(ref, update) do
+    %{
+      ref
+      | value: augment_value(update),
+        version: update.version,
+        item_versions: Map.get(update, :item_versions)
+    }
+  end
 
-    cached =
-      case previous do
-        %Ref{events: ^events, value: %Solve.Collection{items: items}} -> items
-        _ -> %{}
-      end
+  # Complete snapshots are self-contained. Older apps supply worker PIDs
+  # instead of logical routes. Incremental edits retain untouched rows above.
+  defp augment_value(%Update{kind: :collection, exposed_state: %Solve.Collection{} = rows} = u) do
+    routes = Map.get(u, :event_route) || u.routes || %{}
 
     items =
-      :maps.map(
-        fn id, item ->
-          pid = Map.get(routes, id)
-          Map.put(validate_item!(item), @events_key, collection_events(cached, id, pid, events))
-        end,
-        collection.items
-      )
+      :maps.map(fn id, row -> with_events(row, Map.get(routes, id), u.events) end, rows.items)
 
-    %{collection | items: items}
+    %{rows | items: items}
   end
 
-  defp augment_value(%Update{exposed_state: nil}, _previous), do: nil
+  defp augment_value(%Update{exposed_state: nil}), do: nil
 
-  defp augment_value(%Update{exposed_state: value} = update, _previous) do
-    Map.put(validate_item!(value), @events_key, direct_events(update.pid, update.events))
-  end
+  defp augment_value(%Update{} = u),
+    do: with_events(u.exposed_state, Map.get(u, :event_route) || u.pid, u.events)
 
-  defp collection_events(_cached, _id, _pid, []), do: %{}
+  defp with_events(value, route, events),
+    do: Map.put(validate_item!(value), @events_key, direct_events(route, events))
 
-  defp collection_events(cached, id, pid, [first | _] = events) do
-    # Every binding in a row routes to the same PID. Check one after matching
-    # the full event list, rather than retaining a second ID-to-PID map.
-    case cached do
-      %{^id => %{@events_key => %{^first => {^pid, _}} = bindings}} -> bindings
-      _ -> direct_events(pid, events)
-    end
+  defp direct_events({pid, id, ref}, events) when is_pid(pid) and is_reference(ref) do
+    Map.new(events || [], &{&1, {pid, {:solve_event, {id, ref, &1}}}})
   end
 
   defp direct_events(pid, events) when is_pid(pid) do

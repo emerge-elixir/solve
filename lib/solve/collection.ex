@@ -47,6 +47,46 @@ defmodule Solve.Collection do
     Enum.map(ids, fn id -> {id, Map.fetch!(items, id)} end)
   end
 
+  @doc """
+  Applies a raw collection subscription update to the caller's current value.
+
+  Start with `Solve.subscribe/2` and apply each update for the same app and
+  collection in delivery order. Membership edits change the ordered IDs and
+  supply new rows. An item update replaces one row without reordering it.
+  Use `Solve.Lookup.collection/2` for a cache that also tracks row versions.
+  """
+  @spec apply_update(t(map()), Solve.Update.t()) :: t(map())
+  def apply_update(collection, %Solve.Update{kind: :collection, exposed_state: op}) do
+    case op do
+      %__MODULE__{} = value ->
+        value
+
+      {:item, id, value} ->
+        if is_map_key(collection.items, id),
+          do: %{collection | items: Map.replace!(collection.items, id, value)},
+          else: collection
+
+      {:membership, ids, additions} ->
+        ids = subscribed_ids(collection, ids, additions)
+        patch(collection, ids, Map.new(additions, fn {id, u} -> {id, u.exposed_state} end))
+    end
+  end
+
+  # A cold read omits already retired PIDs. An earlier structural change
+  # still awaiting first exposure can list one as retained, not as an add.
+  @doc false
+  def subscribed_ids(collection, ids, additions) do
+    Enum.filter(ids, &(is_map_key(collection.items, &1) or is_map_key(additions, &1)))
+  end
+
+  @doc false
+  def patch(collection, :same, puts), do: %{collection | items: Map.merge(collection.items, puts)}
+
+  def patch(collection, ids, puts) do
+    items = Map.merge(collection.items, puts)
+    %__MODULE__{ids: ids, items: Map.new(ids, fn id -> {id, Map.fetch!(items, id)} end)}
+  end
+
   @doc "Replaces an item without reordering or appends a new ID. Use `new/1` for bulk builds."
   @spec put(t(item), id(), item) :: t(item) when item: var
   def put(%__MODULE__{} = collection, id, item) do

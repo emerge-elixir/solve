@@ -273,24 +273,24 @@ defmodule Solve.OptimizationTest do
              end)
   end
 
-  test "Lookup reuses event maps on edits and reorders but replaces changed routes" do
+  test "Lookup preserves event bindings across edits and reorders but replaces changed routes" do
     entries = [{1, true}, {1.0, true}, {2, true}]
     app = start_supervised!({Recollect, name: nil, params: entries})
     catalog = Solve.controller_pid(app, :catalog)
     original = Lookup.collection(app, :rows)
     row = Solve.controller_pid(app, {:rows, 1})
     Controller.dispatch(row, :set, 7)
-    edited = accept_rows(app, 0)
+    edited = accept_rows(app)
     assert edited.items[1].value == 7
     assert edited.items[1].events_ == original.items[1].events_
 
     Controller.dispatch(catalog, :set, {1, Enum.reverse(entries)})
-    reordered = accept_rows(app, 0)
+    reordered = accept_rows(app)
     assert reordered.ids === [2, 1.0, 1]
     assert reordered.items === edited.items
 
     Controller.dispatch(catalog, :set, {2, [{2, true}, {1.0, :replacement}, {1, true}]})
-    replaced = accept_rows(app, 1)
+    replaced = accept_rows(app)
     refute replaced.items[1.0].events_ == original.items[1.0].events_
     assert replaced.items[1] === edited.items[1]
   end
@@ -685,13 +685,12 @@ defmodule Solve.OptimizationTest do
              Map.delete(before.exposed_state.items, 1)
   end
 
-  defp accept_rows(app, builds) do
+  defp accept_rows(app) do
     assert_receive %Solve.Message{payload: %{app: ^app, controller_name: :rows} = update} =
                      message,
                    1_000
 
-    assert {%{^app => %{collections: [:rows]}}, [^builds]} =
-             counts([{Lookup, :direct_events, 2}], fn -> Lookup.handle_message(message) end)
+    assert %{^app => %{collections: [:rows]}} = Lookup.handle_message(message)
 
     installed = Lookup.collection(app, :rows)
     assert installed.ids === update.exposed_state.ids
